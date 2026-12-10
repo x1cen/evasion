@@ -6,25 +6,21 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  RUSTFLAGS: "-D warnings"
 
 jobs:
-  build:
-    name: Build & Test
+  check:
+    name: Check
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.ref_name }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Cache cargo registry + index
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -33,30 +29,72 @@ jobs:
           key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-registry-
 
-      - name: Cache build artifacts
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: target
-          key: cargo-target-${{ runner.os }}-stable-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-target-${{ runner.os }}-stable-
-            cargo-target-${{ runner.os }}-
+          key: cargo-check-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-check-${{ runner.os }}-
 
-      - name: Check formatting
+      - name: fmt
         run: cargo fmt --check
 
-      - name: Clippy
+      - name: clippy
         run: cargo clippy --all-targets -- -D warnings
+        env:
+          RUSTFLAGS: "-D warnings"
 
-      - name: Build (debug)
-        run: cargo build
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            artifact: evasion-linux-amd64
+          - target: aarch64-unknown-linux-gnu
+            artifact: evasion-linux-arm64
+          - target: x86_64-unknown-linux-musl
+            artifact: evasion-linux-amd64-musl
+          - target: aarch64-unknown-linux-musl
+            artifact: evasion-linux-arm64-musl
 
-      - name: Build (release)
-        run: cargo build --release
-
-      - name: Upload release binary
-        uses: actions/upload-artifact@v4
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: evasion-linux-amd64
-          path: target/release/evasion
-          retention-days: 7
+          ref: ${{ github.ref_name }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-registry-
+
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-cross-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-cross-${{ matrix.target }}-
+
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build
+        run: cross build --release --target ${{ matrix.target }}
+
+      - name: Rename binary
+        run: cp target/${{ matrix.target }}/release/evasion ${{ matrix.artifact }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          retention-days: 30
