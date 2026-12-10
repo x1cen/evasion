@@ -130,7 +130,7 @@ fn process_rx_frame(frame: &[u8], sockets: &[RawSocket], cfg: &Config) {
             Ok(s) => s,
             Err(_) => "",
         };
-        if let Some(&_peer_idx) = cfg.hid_map.get(&hid_str as &str) {
+        if let Some(&_peer_idx) = cfg.hid_map.get(&*hid_str) {
             let inner = &frame[ETH_HLEN + HID_HLEN..];
             forward_to_app(inner, sockets, cfg);
             return;
@@ -182,7 +182,7 @@ fn send_to_peer(frame: &[u8], hid: &str, our_mac: &[u8; 6], sockets: &[RawSocket
     if frame.len() >= 14 {
         out[12..14].copy_from_slice(&frame[12..14]);
     }
-    out[14..14 + HID_HLEN].copy_from_slice(&hid_bytes);
+    out[14..14 + HID_LEN].copy_from_slice(&hid_bytes);
     if frame.len() > ETH_HLEN {
         out[14 + HID_HLEN..].copy_from_slice(&frame[ETH_HLEN..]);
     }
