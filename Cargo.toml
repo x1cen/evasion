@@ -1,0 +1,29 @@
+[package]
+name = "evasion"
+version = "0.1.0"
+edition = "2021"
+description = "Packet injection / tunneling tool"
+license = "MIT"
+
+[[bin]]
+name = "evasion"
+path = "src/main.rs"
+
+[dependencies]
+clap              = { version = "4",    features = ["derive"] }
+serde             = { version = "1",    features = ["derive"] }
+serde_json        = "1"
+thiserror         = "1"
+libc              = "0.2"
+parking_lot       = "0.12"
+crossbeam-channel = "0.5"
+hex               = "0.4"
+
+[features]
+xdp = []
+
+[profile.release]
+opt-level   = 3
+lto         = true
+codegen-units = 1
+strip       = "symbols"
