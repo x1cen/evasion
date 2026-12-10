@@ -7,18 +7,19 @@ use std::sync::{
 };
 
 use crate::{
-    config::Config,
+    config::{Config, HID_LEN},
     error::{Error, Result},
     metrics,
     packet::{ETH_HLEN, HID_HLEN},
     pool::{Pool, DEFAULT_BUF_SIZE, DEFAULT_COUNT},
     raw_socket::RawSocket,
-    rcu::Reader,
+    rcu::{RcuCell, Reader},
 };
 
 const EPOLL_EVENTS: usize = 128;
 
-pub fn run(cfg: Arc<Config>, running: Arc<AtomicBool>) -> Result<()> {
+pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()> {
+    let cfg = rcu_cfg.load();
     let pool = Pool::new(DEFAULT_COUNT, DEFAULT_BUF_SIZE)
         .map_err(|e| Error::Socket(format!("pool: {}", e)))?;
 
@@ -65,6 +66,7 @@ pub fn run(cfg: Arc<Config>, running: Arc<AtomicBool>) -> Result<()> {
     while running.load(Ordering::Acquire) {
         let n = unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), EPOLL_EVENTS as i32, 500) };
         rcu_reader.quiescent();
+        let cfg = rcu_cfg.load();
 
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -125,10 +127,18 @@ fn route_frame(frame: &[u8], sockets: &[RawSocket], cfg: &Config) {
         return;
     }
 
-    let hid = &frame[ETH_HLEN..ETH_HLEN + HID_HLEN];
-    let hid_str = hex::encode(hid);
+    let hid = &frame[ETH_HLEN..ETH_HLEN + HID_LEN];
+    let hid_str = match std::str::from_utf8(hid) {
+        Ok(s) => s,
+        Err(_) => {
+            metrics::global()
+                .drop_filter
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
 
-    let peer_idx = match cfg.hid_map.get(&hid_str) {
+    let peer_idx = match cfg.hid_map.get(&hid_str as &str) {
         Some(&i) => i,
         None => {
             metrics::global()

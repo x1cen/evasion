@@ -24,13 +24,15 @@
 //! }
 //! ```
 
+use std::fmt::Write as FmtWrite;
+
 use crate::config::LoggerSettings;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -109,6 +111,8 @@ static G_LEVEL: AtomicI32 = AtomicI32::new(Level::Info as i32);
 static G_RUNNING: AtomicBool = AtomicBool::new(false);
 pub static G_EMITTED: AtomicU64 = AtomicU64::new(0);
 pub static G_DROPPED: AtomicU64 = AtomicU64::new(0);
+static G_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static G_SENDER: OnceLock<Sender<Record>> = OnceLock::new();
 
 struct GlobalLogger {
     tx: Option<Sender<Record>>,
@@ -253,7 +257,35 @@ fn format_record(rec: &Record, fmt: Format, name: &str) -> String {
             rec.msg
         ),
         Format::Json => {
-            let escaped = rec.msg.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped = rec
+                .msg
+                .chars()
+                .fold(String::with_capacity(rec.msg.len()), |mut s, c| {
+                    match c {
+                        '\\' => {
+                            s.push_str("\\\\");
+                        }
+                        '"' => {
+                            s.push_str("\\\"");
+                        }
+                        '\n' => {
+                            s.push_str("\\n");
+                        }
+                        '\r' => {
+                            s.push_str("\\r");
+                        }
+                        '\t' => {
+                            s.push_str("\\t");
+                        }
+                        c if (c as u32) < 0x20 => {
+                            let _ = write!(s, "\\u{:04x}", c as u32);
+                        }
+                        c => {
+                            s.push(c);
+                        }
+                    }
+                    s
+                });
             format!(
                 "{{\"ts\":\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z\",\
                  \"level\":\"{}\",\"logger\":\"{}\",\
@@ -378,8 +410,12 @@ pub fn shutdown() {
 
 /// Flush without stopping (blocks until the ring drains).
 pub fn flush() {
-    // Send a sentinel-free approach: just sleep briefly if async
-    thread::sleep(std::time::Duration::from_millis(5));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    while G_EMITTED.load(Ordering::Relaxed) > G_WRITTEN.load(Ordering::Relaxed)
+        && std::time::Instant::now() < deadline
+    {
+        thread::yield_now();
+    }
 }
 
 pub fn get_level() -> Level {
@@ -415,9 +451,7 @@ pub fn emit(level: Level, file: &'static str, line: u32, func: &'static str, msg
         msg: msg.into_boxed_str(),
     };
 
-    let guard = logger().lock().unwrap();
-
-    if let Some(ref tx) = guard.tx {
+    if let Some(tx) = G_SENDER.get() {
         match tx.try_send(rec) {
             Ok(_) => {}
             Err(TrySendError::Full(_)) => {
@@ -425,12 +459,14 @@ pub fn emit(level: Level, file: &'static str, line: u32, func: &'static str, msg
             }
             Err(_) => {}
         }
-    } else if let Some(ref sw) = guard.sync_w {
+        return;
+    }
+    let guard = logger().lock().unwrap();
+    if let Some(ref sw) = guard.sync_w {
         if let Ok(mut w) = sw.lock() {
             w.write(&rec);
         }
     } else {
-        // Fallback: write directly to stderr before logger is init'd
         let line = format_record(&rec, Format::Text, "evasion");
         let _ = write!(std::io::stderr(), "{}", line);
     }
@@ -439,6 +475,7 @@ pub fn emit(level: Level, file: &'static str, line: u32, func: &'static str, msg
 fn writer_loop(rx: Receiver<Record>, mut sw: SyncWriter) {
     for rec in rx.iter() {
         sw.write(&rec);
+        G_WRITTEN.fetch_add(1, Ordering::Relaxed);
     }
     // Channel closed → flush
     if let Some(ref mut rf) = sw.file {
