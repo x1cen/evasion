@@ -87,6 +87,8 @@ impl Pool {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 let idx = unsafe { *self.free_stack.add(new as usize) };
                 let ptr = unsafe { self.block.add(idx as usize * self.buf_size as usize) };
+                // SAFETY: zeroing our own allocated block before handing it out.
+                unsafe { std::ptr::write_bytes(ptr, 0, self.buf_size as usize) };
                 return Some(PoolBuf {
                     pool: self,
                     idx,

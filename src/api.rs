@@ -123,7 +123,17 @@ impl ApiServer {
                             conns.remove(&fd);
                         }
                         Ok(n) => {
-                            let req = String::from_utf8_lossy(&buf[..n]);
+                            // Accumulate until we have a complete header block.
+                            let mut acc = buf[..n].to_vec();
+                            while !acc.windows(4).any(|w| w == b"\r\n\r\n") && acc.len() < BUF_SIZE
+                            {
+                                let mut tmp = [0u8; 512];
+                                match stream.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(m) => acc.extend_from_slice(&tmp[..m]),
+                                }
+                            }
+                            let req = String::from_utf8_lossy(&acc);
                             let resp = self.handle(&req);
                             let _ = stream.write_all(resp.as_bytes());
                             self.epoll_del(epfd, fd);

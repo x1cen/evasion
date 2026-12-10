@@ -2,6 +2,41 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0 — leave empty to skip release)"
+        required: false
+        default: ""
+      pre_release:
+        description: "Mark as pre-release?"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      release_notes:
+        description: "Release notes (optional)"
+        required: false
+        default: ""
+      targets:
+        description: "Build targets (comma-separated, or 'all')"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - amd64-only
+          - arm64-only
+          - musl-only
+      skip_checks:
+        description: "Skip fmt + clippy checks?"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 env:
   CARGO_TERM_COLOR: always
@@ -9,8 +44,9 @@ env:
 
 jobs:
   check:
-    name: Check
+    name: Check (fmt + clippy)
     runs-on: ubuntu-latest
+    if: ${{ inputs.skip_checks == 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,30 +80,51 @@ jobs:
           RUSTFLAGS: "-D warnings"
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.artifact }}
     runs-on: ubuntu-latest
-    needs: check
+    needs: [check]
+    if: always() && (needs.check.result == 'success' || needs.check.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             artifact: evasion-linux-amd64
+            group: amd64
           - target: aarch64-unknown-linux-gnu
             artifact: evasion-linux-arm64
+            group: arm64
           - target: x86_64-unknown-linux-musl
             artifact: evasion-linux-amd64-musl
+            group: musl
           - target: aarch64-unknown-linux-musl
             artifact: evasion-linux-arm64-musl
+            group: musl
 
     steps:
+      - name: Check if this target is selected
+        id: gate
+        run: |
+          sel="${{ inputs.targets }}"
+          grp="${{ matrix.group }}"
+          if [ "$sel" = "all" ] || \
+             [ "$sel" = "${grp}-only" ] || \
+             [ "$sel" = "musl-only" -a "$grp" = "musl" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
         with:
           ref: ${{ github.ref_name }}
 
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.gate.outputs.run == 'true'
 
       - uses: actions/cache@v4
+        if: steps.gate.outputs.run == 'true'
         with:
           path: |
             ~/.cargo/registry/index
@@ -77,24 +134,77 @@ jobs:
           restore-keys: cargo-registry-
 
       - uses: actions/cache@v4
+        if: steps.gate.outputs.run == 'true'
         with:
           path: target
           key: cargo-cross-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-cross-${{ matrix.target }}-
 
       - name: Install cross
+        if: steps.gate.outputs.run == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: cross
 
       - name: Build
+        if: steps.gate.outputs.run == 'true'
         run: cross build --release --target ${{ matrix.target }}
 
       - name: Rename binary
+        if: steps.gate.outputs.run == 'true'
         run: cp target/${{ matrix.target }}/release/evasion ${{ matrix.artifact }}
 
       - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true'
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
           retention-days: 30
+
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: ${{ inputs.version != '' && needs.build.result == 'success' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+
+      - name: Flatten dist/
+        run: |
+          find dist/ -type f -exec mv {} dist/ \; 2>/dev/null || true
+          find dist/ -empty -type d -delete 2>/dev/null || true
+          ls -lh dist/
+
+      - name: Create release tag
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag "v${{ inputs.version }}" || true
+          git push origin "v${{ inputs.version }}" || true
+
+      - name: Build release notes
+        id: notes
+        run: |
+          NOTES="${{ inputs.release_notes }}"
+          if [ -z "$NOTES" ]; then
+            NOTES="Release v${{ inputs.version }}"
+          fi
+          echo "text=$NOTES" >> "$GITHUB_OUTPUT"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          body: ${{ steps.notes.outputs.text }}
+          prerelease: ${{ inputs.pre_release == 'true' }}
+          files: dist/*
+          fail_on_unmatched_files: false

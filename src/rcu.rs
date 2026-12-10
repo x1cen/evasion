@@ -133,60 +133,40 @@ pub fn synchronize() {
         if all_quiescent {
             break;
         }
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_micros(50));
     }
     log_debug!("rcu: synchronize done epoch={}", target);
 }
 
 // ---- RcuCell — atomic config pointer ----
 
-use std::sync::atomic::AtomicPtr;
-
-/// Atomic-pointer cell for a hot-reloadable value.
-/// Readers call `load()` to get an Arc; writer calls `swap()`.
+/// Atomic config cell — readers get a cheap Arc clone, writer swaps without blocking readers.
+/// Uses an RwLock so load() is always race-free regardless of when quiescent() is called.
 pub struct RcuCell<T: Send + Sync + 'static> {
-    ptr: AtomicPtr<Arc<T>>,
+    inner: parking_lot::RwLock<Arc<T>>,
 }
 
 impl<T: Send + Sync + 'static> RcuCell<T> {
     pub fn new(value: T) -> Self {
-        let arc = Box::new(Arc::new(value));
         Self {
-            ptr: AtomicPtr::new(Box::into_raw(arc)),
+            inner: parking_lot::RwLock::new(Arc::new(value)),
         }
     }
 
-    /// Fast-path read; safe to call from any thread.
+    /// Fast read — read-lock is uncontended in the common case.
+    #[inline]
     pub fn load(&self) -> Arc<T> {
-        let raw = self.ptr.load(Ordering::Acquire);
-        // SAFETY: pointer is always valid (we never free until after synchronize).
-        let arc = unsafe { &*raw };
-        Arc::clone(arc)
+        Arc::clone(&*self.inner.read())
     }
 
-    /// Publish a new value.  Caller must call `synchronize()` before freeing
-    /// the old Arc — this method does it for you and returns the old Arc.
+    /// Publish a new value and return the old Arc.
     pub fn swap(&self, new_val: T) -> Arc<T> {
-        let new_arc = Box::new(Arc::new(new_val));
-        let new_raw = Box::into_raw(new_arc);
-        let old_raw = self.ptr.swap(new_raw, Ordering::AcqRel);
-        // Wait until all readers have seen the new pointer.
+        let mut w = self.inner.write();
+        let old = Arc::clone(&*w);
+        *w = Arc::new(new_val);
+        drop(w);
         synchronize();
-        // Now safe to drop the old Arc.
-        // SAFETY: old_raw was created by Box::into_raw above and no longer used.
-        let old_box = unsafe { Box::from_raw(old_raw) };
-        Arc::clone(&*old_box)
-    }
-}
-
-impl<T: Send + Sync + 'static> Drop for RcuCell<T> {
-    fn drop(&mut self) {
-        let raw = self.ptr.load(Ordering::Acquire);
-        if !raw.is_null() {
-            unsafe {
-                drop(Box::from_raw(raw));
-            }
-        }
+        old
     }
 }
 

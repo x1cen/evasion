@@ -240,7 +240,7 @@ impl Snapshot {
     pub fn to_prometheus(&self) -> String {
         macro_rules! gauge {
             ($name:ident) => {
-                format!("injspoof_{} {}\n", stringify!($name), self.$name)
+                format!("evasion_{} {}\n", stringify!($name), self.$name)
             };
         }
         let mut out = String::with_capacity(2048);

@@ -1004,6 +1004,7 @@ pub fn random_u32() -> u32 {
                 .as_nanos() as u64;
             x = ns.wrapping_mul(0x9E3779B97F4A7C15)
                 ^ (std::process::id() as u64).wrapping_mul(0xBF58476D1CE4E5B9)
+                // SAFETY: pthread_self() is always safe to call from any thread.
                 ^ (unsafe { libc::pthread_self() } as u64).wrapping_mul(0x6C62272E07BB0142);
             if x == 0 {
                 x = 0xDEAD_BEEF_CAFE_BABE;
