@@ -1,3 +1,5 @@
 /target/
 .git-sha1-bak/
 .git-sha256-bak/
+plans/
+advisor-plans/
