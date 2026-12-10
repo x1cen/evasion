@@ -140,8 +140,7 @@ impl RawSocket {
         });
 
         for (i, &et) in ethertype_list.iter().enumerate() {
-            let remaining = (n - 1 - i) as u8;
-            // JEQ et, jump-past-remaining+1 (to RET MAX), 0 (fall through)
+            let remaining = (n - i) as u8;
             insns.push(BpfInsn {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: remaining,

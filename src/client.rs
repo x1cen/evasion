@@ -7,18 +7,19 @@ use std::sync::{
 };
 
 use crate::{
-    config::Config,
+    config::{Config, HID_LEN},
     error::{Error, Result},
     metrics,
     packet::{ETH_HLEN, HID_HLEN},
     pool::{Pool, DEFAULT_BUF_SIZE, DEFAULT_COUNT},
     raw_socket::RawSocket,
-    rcu::Reader,
+    rcu::{RcuCell, Reader},
 };
 
 const EPOLL_EVENTS: usize = 64;
 
-pub fn run(cfg: Arc<Config>, running: Arc<AtomicBool>) -> Result<()> {
+pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()> {
+    let cfg = rcu_cfg.load();
     let pool = Pool::new(DEFAULT_COUNT, DEFAULT_BUF_SIZE)
         .map_err(|e| Error::Socket(format!("pool: {}", e)))?;
 
@@ -65,6 +66,7 @@ pub fn run(cfg: Arc<Config>, running: Arc<AtomicBool>) -> Result<()> {
     while running.load(Ordering::Acquire) {
         let n = unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), EPOLL_EVENTS as i32, 500) };
         rcu_reader.quiescent();
+        let cfg = rcu_cfg.load();
 
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -122,10 +124,13 @@ fn process_rx_frame(frame: &[u8], sockets: &[RawSocket], cfg: &Config) {
         return;
     }
 
-    if frame.len() > ETH_HLEN + HID_HLEN {
-        let hid = &frame[ETH_HLEN..ETH_HLEN + HID_HLEN];
-        let hid_str = hex::encode(hid);
-        if let Some(&_peer_idx) = cfg.hid_map.get(&hid_str) {
+    if frame.len() > ETH_HLEN + HID_LEN {
+        let hid = &frame[ETH_HLEN..ETH_HLEN + HID_LEN];
+        let hid_str = match std::str::from_utf8(hid) {
+            Ok(s) => s,
+            Err(_) => "",
+        };
+        if let Some(&_peer_idx) = cfg.hid_map.get(&hid_str as &str) {
             let inner = &frame[ETH_HLEN + HID_HLEN..];
             forward_to_app(inner, sockets, cfg);
             return;
@@ -164,13 +169,11 @@ fn send_to_peer(frame: &[u8], hid: &str, our_mac: &[u8; 6], sockets: &[RawSocket
     if sockets.is_empty() {
         return;
     }
-    let hid_bytes = match hex::decode(hid) {
-        Ok(b) if b.len() == HID_HLEN => b,
-        _ => {
-            log_warn!("client: invalid HID {}", hid);
-            return;
-        }
-    };
+    if hid.len() != HID_LEN {
+        log_warn!("client: invalid HID length {}", hid);
+        return;
+    }
+    let hid_bytes = hid.as_bytes().to_vec();
 
     let total = ETH_HLEN + HID_HLEN + (frame.len().saturating_sub(ETH_HLEN));
     let mut out = vec![0u8; total];

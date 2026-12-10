@@ -96,7 +96,7 @@ fn main() {
 
     config::dump(&cfg);
 
-    let cfg = Arc::new(cfg);
+    let cfg = Arc::new(rcu::RcuCell::new(cfg));
     let running = Arc::new(AtomicBool::new(true));
 
     // Signal handling — static flag polled by a background thread
@@ -137,22 +137,27 @@ fn main() {
     }
 
     // Management API
-    if cfg.api.enabled && cfg.api.port > 0 {
-        let token = cfg.api.token.clone();
-        let bind = cfg.api.address.clone();
-        let port = cfg.api.port;
-        let r = Arc::clone(&running);
-        let tx = reload_tx.clone();
-        std::thread::spawn(move || match api::ApiServer::new(&bind, port, token, tx) {
-            Ok(srv) => srv.run(r),
-            Err(e) => log_error!("api: {}", e),
-        });
+    {
+        let snap = cfg.load();
+        let api = &snap.api;
+        if api.enabled && api.port > 0 {
+            let token = api.token.clone();
+            let bind = api.address.clone();
+            let port = api.port;
+            let r = Arc::clone(&running);
+            let tx = reload_tx.clone();
+            std::thread::spawn(move || match api::ApiServer::new(&bind, port, token, tx) {
+                Ok(srv) => srv.run(r),
+                Err(e) => log_error!("api: {}", e),
+            });
+        }
     }
 
     // Hot-reload watcher
     {
         let cfg_path = cli.config.clone();
         let r = Arc::clone(&running);
+        let rcu = Arc::clone(&cfg);
         std::thread::spawn(move || {
             while r.load(Ordering::Acquire) {
                 if reload_rx
@@ -161,7 +166,10 @@ fn main() {
                 {
                     log_info!("evasion: reloading config from {}", cfg_path);
                     match config::load(Path::new(&cfg_path), cfg_mode) {
-                        Ok(_new_cfg) => log_info!("evasion: config reloaded ok"),
+                        Ok(new_cfg) => {
+                            rcu.swap(new_cfg);
+                            log_info!("evasion: config reloaded ok");
+                        }
                         Err(e) => log_warn!("evasion: reload failed: {}", e),
                     }
                 }

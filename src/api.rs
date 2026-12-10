@@ -25,6 +25,16 @@ use crate::{
     logger, metrics,
 };
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 const MAX_CONNS: usize = 32;
 const BUF_SIZE: usize = 8192;
 const TIMEOUT_MS: i32 = 10_000;
@@ -151,7 +161,7 @@ impl ApiServer {
                 break;
             }
             if let Some(val) = line.strip_prefix("Authorization: Bearer ") {
-                if val.trim() == self.token {
+                if constant_time_eq(val.trim().as_bytes(), self.token.as_bytes()) {
                     authed = true;
                 }
             }

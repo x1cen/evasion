@@ -248,6 +248,9 @@ impl SourcePool {
 
     fn ip_at_offset(&self, offset: u64) -> u32 {
         let pos = self.prefix_sum.partition_point(|&s| s <= offset);
+        if self.subnets.is_empty() {
+            return 0;
+        }
         let block = pos.min(self.subnets.len() - 1);
         let base = if block == 0 {
             0
@@ -516,10 +519,14 @@ fn build_api(j: JsonApi) -> Result<ApiEndpoint> {
     let enabled = j.enabled.unwrap_or(j.address.is_some());
     let address = j.address.unwrap_or_else(|| "127.0.0.1".into());
     let port = j.port.unwrap_or(9090);
+    let token = j
+        .token
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| Error::Config("api.token must not be empty".into()))?;
     Ok(ApiEndpoint {
         address,
         port,
-        token: j.token.unwrap_or_default(),
+        token,
         enabled,
     })
 }
@@ -627,13 +634,13 @@ fn build_source_pool(j: JsonSourceConfig) -> Result<SourcePool> {
 
     if exclude_private || exclude_reserved || exclude_multicast {
         pool.subnets.retain(|c| {
-            if exclude_private && ip_is_private(c.first_ip) && ip_is_private(c.last_ip) {
+            if exclude_private && (ip_is_private(c.first_ip) || ip_is_private(c.last_ip)) {
                 return false;
             }
-            if exclude_reserved && ip_is_reserved(c.first_ip) && ip_is_reserved(c.last_ip) {
+            if exclude_reserved && (ip_is_reserved(c.first_ip) || ip_is_reserved(c.last_ip)) {
                 return false;
             }
-            if exclude_multicast && ip_is_multicast(c.first_ip) && ip_is_multicast(c.last_ip) {
+            if exclude_multicast && (ip_is_multicast(c.first_ip) || ip_is_multicast(c.last_ip)) {
                 return false;
             }
             true
@@ -653,7 +660,7 @@ fn build_source_pool(j: JsonSourceConfig) -> Result<SourcePool> {
             sum
         })
         .collect();
-    pool.total_hosts = sum as u32;
+    pool.total_hosts = sum.min(u32::MAX as u64) as u32;
 
     // Ports
     if let Some(ref ps) = j.ports {
@@ -921,6 +928,13 @@ fn parse_cidr(s: &str) -> Option<Cidr> {
 }
 
 fn load_provider_file(subnets: &mut Vec<Cidr>, path: &str) -> Result<()> {
+    let p = std::path::Path::new(path);
+    if p.is_absolute() || path.contains("..") {
+        return Err(Error::Config(format!(
+            "provider file path must be relative and within working dir: '{}'",
+            path
+        )));
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::Config(format!("cannot open provider file '{}': {}", path, e)))?;
     for line in text.lines() {
@@ -984,12 +998,13 @@ pub fn random_u32() -> u32 {
     STATE.with(|s| {
         let mut x = s.get();
         if x == 0 {
-            x = (std::time::SystemTime::now()
+            let ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
-                .subsec_nanos() as u64)
-                .wrapping_mul(0x9E3779B97F4A7C15)
-                ^ (std::process::id() as u64).wrapping_mul(0xBF58476D1CE4E5B9);
+                .as_nanos() as u64;
+            x = ns.wrapping_mul(0x9E3779B97F4A7C15)
+                ^ (std::process::id() as u64).wrapping_mul(0xBF58476D1CE4E5B9)
+                ^ (unsafe { libc::pthread_self() } as u64).wrapping_mul(0x6C62272E07BB0142);
             if x == 0 {
                 x = 0xDEAD_BEEF_CAFE_BABE;
             }

@@ -174,7 +174,9 @@ pub fn build_tcp(
 ) -> usize {
     let pl_len = payload.len();
     let total = ETH_HLEN + IP_HLEN + TCP_HLEN + pl_len;
-    assert!(total <= buf.len(), "build_tcp: buf too small");
+    if total > buf.len() {
+        return 0;
+    }
 
     let (seq, ack) = tcp_seq_ack(pl_len as u16);
 
@@ -224,7 +226,9 @@ pub fn build_udp(
 ) -> usize {
     let pl_len = payload.len();
     let total = ETH_HLEN + IP_HLEN + UDP_HLEN + pl_len;
-    assert!(total <= buf.len(), "build_udp: buf too small");
+    if total > buf.len() {
+        return 0;
+    }
 
     write_eth(&mut buf[..ETH_HLEN], src_mac, dst_mac);
     write_ip(
