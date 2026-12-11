@@ -467,10 +467,12 @@ pub fn emit(level: Level, file: &'static str, line: u32, func: &'static str, msg
     if let Some(ref sw) = guard.sync_w {
         if let Ok(mut w) = sw.lock() {
             w.write(&rec);
+            G_WRITTEN.fetch_add(1, Ordering::Relaxed);
         }
     } else {
         let line = format_record(&rec, Format::Text, "evasion");
         let _ = write!(std::io::stderr(), "{}", line);
+        G_WRITTEN.fetch_add(1, Ordering::Relaxed);
     }
 }
 

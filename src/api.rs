@@ -125,7 +125,8 @@ impl ApiServer {
                         Ok(n) => {
                             // Accumulate until we have a complete header block.
                             let mut acc = buf[..n].to_vec();
-                            while !acc.windows(4).any(|w| w == b"\r\n\r\n") && acc.len() < BUF_SIZE
+                            while !acc.windows(4).any(|w| w == b"\r\n\r\n")
+                                && acc.len() < BUF_SIZE * 8
                             {
                                 let mut tmp = [0u8; 512];
                                 match stream.read(&mut tmp) {
