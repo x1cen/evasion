@@ -827,8 +827,10 @@ fn detect_iface_mac(name: &str) -> Option<[u8; 6]> {
         let mut ifr: libc::ifreq = std::mem::zeroed();
         let bytes = cname.as_bytes_with_nul();
         let len = bytes.len().min(libc::IFNAMSIZ);
-        ifr.ifr_name[..len]
-            .copy_from_slice(std::slice::from_raw_parts(bytes.as_ptr() as *const i8, len));
+        ifr.ifr_name[..len].copy_from_slice(std::slice::from_raw_parts(
+            bytes.as_ptr() as *const libc::c_char,
+            len,
+        ));
         let r = libc::ioctl(fd, libc::SIOCGIFHWADDR, &mut ifr as *mut _);
         libc::close(fd);
         if r < 0 {
@@ -854,8 +856,10 @@ fn detect_iface_index(name: &str) -> Option<i32> {
         let mut ifr: libc::ifreq = std::mem::zeroed();
         let bytes = cname.as_bytes_with_nul();
         let len = bytes.len().min(libc::IFNAMSIZ);
-        ifr.ifr_name[..len]
-            .copy_from_slice(std::slice::from_raw_parts(bytes.as_ptr() as *const i8, len));
+        ifr.ifr_name[..len].copy_from_slice(std::slice::from_raw_parts(
+            bytes.as_ptr() as *const libc::c_char,
+            len,
+        ));
         let r = libc::ioctl(fd, libc::SIOCGIFINDEX, &mut ifr as *mut _);
         libc::close(fd);
         if r < 0 {
