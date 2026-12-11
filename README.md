@@ -48,24 +48,123 @@ cargo build --release --features xdp
 
 ## Usage
 
+```
+evasion [OPTIONS]
+evasion <COMMAND>
+```
+
+### Daemon mode
+
 ```bash
-# server mode
-sudo ./target/release/evasion --config examples/server.json --mode server
+# server
+sudo evasion run --mode server --config examples/server.json
 
-# client mode
-sudo ./target/release/evasion --config examples/client.json --mode client
+# client
+sudo evasion run --mode client --config examples/client.json
 
-# reload config without restart
+# legacy flat flags (equivalent)
+sudo evasion --mode server --config examples/server.json
+
+# reload config without restart (no downtime)
 kill -HUP $(pidof evasion)
 ```
 
-### CLI flags
+### Management subcommands
+
+#### `list-ifaces`
+List all network interfaces with index, MAC, flags, state and MTU.
+
+```bash
+evasion list-ifaces
+```
+
+```
+Index  Interface            MAC                  Flags
+──────────────────────────────────────────────────────────────────────
+1      lo                   00:00:00:00:00:00    UP,LOOPBACK state=unknown mtu=65536
+4      eth0                 02:fc:00:00:00:01    UP,MULTICAST state=up mtu=1400
+```
+
+---
+
+#### `gen-hid`
+Generate one or more cryptographically random 10-character HIDs.
+
+```bash
+evasion gen-hid              # one HID
+evasion gen-hid --count 5   # five HIDs
+```
+
+```
+Options:
+  -c, --count <COUNT>  How many HIDs to generate [default: 1]
+```
+
+Uses `getrandom(2)` with a charset that excludes ambiguous characters (`0/O`, `1/l/I`).
+
+---
+
+#### `check-config`
+Validate a config file and print a summary. Exits `0` on success, `1` on error. Does **not** start the daemon.
+
+```bash
+evasion check-config --config examples/server.json --mode server
+evasion check-config --config examples/client.json --mode client
+```
+
+```
+Options:
+  -c, --config <CONFIG>  Path to config file [default: config.json]
+  -m, --mode <MODE>      client | server [default: server]
+```
+
+Example output:
+```
+config: OK
+INFO config loaded: mode=Server peers=2 policy_rules=2 interfaces=1
+```
+
+---
+
+#### `status`
+Fetch live status and metrics from a running evasion instance via its management API.
+
+```bash
+evasion status --addr 127.0.0.1:8080 --token <token>
+```
+
+```
+Options:
+  -a, --addr <ADDR>    Management API address [default: 127.0.0.1:8080]
+  -t, --token <TOKEN>  Bearer token (required)
+```
+
+Prints `/status` (uptime) followed by all `/metrics` counters.
+
+---
+
+#### `fastpath-info`
+Show whether the AF_XDP fastpath is compiled in and available.
+
+```bash
+evasion fastpath-info
+```
+
+```
+fastpath: AF_XDP fastpath not compiled (enable feature 'xdp')
+# or, when compiled with --features xdp:
+fastpath: AF_XDP fastpath available (zero-copy=true busy-poll=false queues=4)
+```
+
+---
+
+### `run` flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c, --config` | `config.json` | Path to JSON config file |
-| `-m, --mode` | `client` | `client` or `server` |
-| `-v, --verbose` | off | Override log level to debug |
+| `-m, --mode` | — | `client` or `server` (required) |
+| `-l, --log-level` | from config | Override: `trace` `debug` `info` `warn` `error` |
 
 ---
 
