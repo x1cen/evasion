@@ -63,10 +63,16 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
     let rcu_reader = Reader::register().ok_or_else(|| Error::Config("rcu: no slot".into()))?;
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; EPOLL_EVENTS];
 
+    let mut last_epoch = 0u64;
+    let mut cfg = rcu_cfg.load();
     while running.load(Ordering::Acquire) {
         let n = unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), EPOLL_EVENTS as i32, 500) };
         rcu_reader.quiescent();
-        let cfg = rcu_cfg.load();
+        let cur_epoch = crate::rcu::current_epoch();
+        if cur_epoch != last_epoch {
+            cfg = rcu_cfg.load();
+            last_epoch = cur_epoch;
+        }
 
         if n < 0 {
             let e = std::io::Error::last_os_error();
