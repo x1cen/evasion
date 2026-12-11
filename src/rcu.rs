@@ -173,3 +173,9 @@ impl<T: Send + Sync + 'static> RcuCell<T> {
 // SAFETY: RcuCell only exposes Arc<T> which is Send+Sync.
 unsafe impl<T: Send + Sync + 'static> Send for RcuCell<T> {}
 unsafe impl<T: Send + Sync + 'static> Sync for RcuCell<T> {}
+
+/// Read the current global epoch — readers can use this to detect config changes.
+#[inline]
+pub fn current_epoch() -> u64 {
+    EPOCH.load(Ordering::Relaxed)
+}

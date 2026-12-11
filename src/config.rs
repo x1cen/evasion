@@ -729,6 +729,12 @@ fn build_peer(j: JsonPeer, policy: &[FirewallRule], interfaces: &[Interface]) ->
             j.hid, HID_LEN
         )));
     }
+    if !j.hid.is_ascii() {
+        return Err(Error::Config(format!(
+            "peer hid '{}' must contain only ASCII characters",
+            j.hid
+        )));
+    }
 
     let addr_be = parse_ipv4_be(&j.address)
         .ok_or_else(|| Error::Config(format!("invalid peer address '{}'", j.address)))?;

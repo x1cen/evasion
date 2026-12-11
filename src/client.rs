@@ -63,10 +63,16 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
     let rcu_reader = Reader::register().ok_or_else(|| Error::Config("rcu: no slot".into()))?;
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; EPOLL_EVENTS];
 
+    let mut last_epoch = 0u64;
+    let mut cfg = rcu_cfg.load();
     while running.load(Ordering::Acquire) {
         let n = unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), EPOLL_EVENTS as i32, 500) };
         rcu_reader.quiescent();
-        let cfg = rcu_cfg.load();
+        let cur_epoch = crate::rcu::current_epoch();
+        if cur_epoch != last_epoch {
+            cfg = rcu_cfg.load();
+            last_epoch = cur_epoch;
+        }
 
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -170,7 +176,20 @@ fn send_to_peer(frame: &[u8], hid: &str, our_mac: &[u8; 6], sockets: &[RawSocket
         log_warn!("client: invalid HID length {}", hid);
         return;
     }
-    let hid_bytes = hid.as_bytes().to_vec();
+    let hid_bytes = hid.as_bytes();
+
+    // Look up peer to get redirect IP + port for bytes 19-24 of the wire header.
+    let (redirect_ip_be, redirect_port) = cfg
+        .hid_map
+        .get(hid)
+        .and_then(|&idx| cfg.peers.get(idx))
+        .map(|p| {
+            p.forwards
+                .first()
+                .map(|f| (f.redirect.addr_be, f.redirect.port))
+                .unwrap_or((p.addr_be, 0))
+        })
+        .unwrap_or((0, 0));
 
     let total = ETH_HLEN + HID_HLEN + (frame.len().saturating_sub(ETH_HLEN));
     let mut out = vec![0u8; total];
@@ -179,7 +198,9 @@ fn send_to_peer(frame: &[u8], hid: &str, our_mac: &[u8; 6], sockets: &[RawSocket
     if frame.len() >= 14 {
         out[12..14].copy_from_slice(&frame[12..14]);
     }
-    out[14..14 + HID_LEN].copy_from_slice(&hid_bytes);
+    out[14..14 + HID_LEN].copy_from_slice(hid_bytes);
+    out[14 + HID_LEN..14 + HID_LEN + 4].copy_from_slice(&redirect_ip_be.to_be_bytes());
+    out[14 + HID_LEN + 4..14 + HID_HLEN].copy_from_slice(&redirect_port.to_be_bytes());
     if frame.len() > ETH_HLEN {
         out[14 + HID_HLEN..].copy_from_slice(&frame[ETH_HLEN..]);
     }

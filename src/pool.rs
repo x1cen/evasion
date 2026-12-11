@@ -96,6 +96,7 @@ impl Pool {
                     len: self.buf_size as usize,
                 });
             }
+            std::hint::spin_loop();
         }
     }
 
@@ -117,6 +118,7 @@ impl Pool {
                 }
                 return;
             }
+            std::hint::spin_loop();
         }
     }
 
