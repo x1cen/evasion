@@ -15,10 +15,10 @@ pub const MAX_PEERS: usize = 4096;
 pub const MAX_FORWARDERS_PER_PEER: usize = 16;
 pub const MAX_FIREWALL_RULES: usize = 32;
 pub const MAX_INTERFACES: usize = 16;
-pub const HID_LEN: usize = 5;
+pub const HID_LEN: usize = 10;
 pub const HID_HASH_SIZE: usize = 16384;
 pub const DEFAULT_FRAGMENT_SIZE: u16 = 1400;
-pub const HID_HLEN: usize = 11; // HID(5) + redirect_ip(4) + redirect_port(2)
+pub const HID_HLEN: usize = 16; // HID(10) + redirect_ip(4) + redirect_port(2)
 
 // ---- mode ----
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
