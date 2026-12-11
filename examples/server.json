@@ -1,58 +1,61 @@
 {
-  "_comment": "evasion — server-side example config",
-
+  "_comment": "evasion \u2014 server-side example config",
   "logger": {
-    "level":  "info",
+    "level": "info",
     "driver": "console+file",
-    "file":   "/var/log/evasion/server.log",
+    "file": "/var/log/evasion/server.log",
     "format": "text",
-    "rotate": { "max_size_mb": 200, "keep": 7 },
-    "async":  true
+    "rotate": {
+      "max_size_mb": 200,
+      "keep": 7
+    },
+    "async": true
   },
-
   "api": {
     "enabled": true,
     "address": "127.0.0.1",
-    "port":    8080,
-    "token":   "CHANGE_ME_STRONG_SECRET_TOKEN"
+    "port": 8080,
+    "token": "CHANGE_ME_STRONG_SECRET_TOKEN"
   },
-
   "interfaces": [
     {
-      "tag":           "wan",
-      "incoming":      "eth0",
-      "outgoing":      "eth0",
-      "gateway_mac":   "aa:bb:cc:dd:ee:ff",
+      "tag": "wan",
+      "incoming": "eth0",
+      "outgoing": "eth0",
+      "gateway_mac": "aa:bb:cc:dd:ee:ff",
       "fragment_size": 1400
     }
   ],
-
   "peers": [
     {
-      "hid":       "0102030405",
-      "address":   "10.0.0.2",
-      "rule":      "default",
+      "hid": "node1",
+      "address": "10.0.0.2",
+      "rule": "default",
       "interface": "wan"
     },
     {
-      "hid":       "0a0b0c0d0e",
-      "address":   "10.0.0.3",
-      "rule":      "strict",
+      "hid": "node2",
+      "address": "10.0.0.3",
+      "rule": "strict",
       "interface": "wan",
       "forwards": [
-        { "bind": "10.0.0.1:9000", "redirect": "192.168.1.100:9000" }
+        {
+          "bind": "10.0.0.1:9000",
+          "redirect": "192.168.1.100:9000"
+        }
       ]
     }
   ],
-
   "policy": [
     {
       "tag": "default",
       "outgoing": {
         "source": {
-          "subnets":          ["10.0.0.0/8"],
-          "strategy":         "round_robin",
-          "exclude_private":  false
+          "subnets": [
+            "10.0.0.0/8"
+          ],
+          "strategy": "round_robin",
+          "exclude_private": false
         },
         "protocol": {
           "name": "udp",
@@ -61,7 +64,9 @@
       },
       "incoming": {
         "source": {
-          "subnets": ["0.0.0.0/0"]
+          "subnets": [
+            "0.0.0.0/0"
+          ]
         },
         "protocol": {
           "name": "udp",
@@ -73,22 +78,26 @@
       "tag": "strict",
       "outgoing": {
         "source": {
-          "subnets":           ["203.0.113.0/24"],
-          "strategy":          "random",
-          "exclude_private":   true,
+          "subnets": [
+            "203.0.113.0/24"
+          ],
+          "strategy": "random",
+          "exclude_private": true,
           "exclude_multicast": true
         },
         "protocol": {
           "name": "tcp",
           "options": {
-            "flags":        "psh+ack",
-            "tcp_seq":      "random"
+            "flags": "psh+ack",
+            "tcp_seq": "random"
           }
         }
       },
       "incoming": {
         "source": {
-          "subnets": ["0.0.0.0/0"]
+          "subnets": [
+            "0.0.0.0/0"
+          ]
         },
         "protocol": {
           "name": "tcp",
@@ -99,11 +108,10 @@
       }
     }
   ],
-
   "fastpath": {
-    "mode":      "disabled",
+    "mode": "disabled",
     "zero_copy": false,
     "busy_poll": false,
-    "queues":    1
+    "queues": 1
   }
 }
