@@ -13,7 +13,7 @@ pub const IP_HLEN: usize = 20;
 pub const TCP_HLEN: usize = 20;
 pub const UDP_HLEN: usize = 8;
 pub const ICMP_HLEN: usize = 8;
-pub const HID_HLEN: usize = 11;
+pub const HID_HLEN: usize = 16;
 pub const MAX_PACKET: usize = 9216;
 pub const PKT_MAX_FRAGS: usize = 64;
 

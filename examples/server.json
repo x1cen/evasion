@@ -28,13 +28,13 @@
   ],
   "peers": [
     {
-      "hid": "node1",
+      "hid": "servernode1",
       "address": "10.0.0.2",
       "rule": "default",
       "interface": "wan"
     },
     {
-      "hid": "node2",
+      "hid": "clientnd02",
       "address": "10.0.0.3",
       "rule": "strict",
       "interface": "wan",
