@@ -126,11 +126,8 @@ fn process_rx_frame(frame: &[u8], sockets: &[RawSocket], cfg: &Config) {
 
     if frame.len() > ETH_HLEN + HID_LEN {
         let hid = &frame[ETH_HLEN..ETH_HLEN + HID_LEN];
-        let hid_str = match std::str::from_utf8(hid) {
-            Ok(s) => s,
-            Err(_) => "",
-        };
-        if let Some(&_peer_idx) = cfg.hid_map.get(&*hid_str) {
+        let hid_str = std::str::from_utf8(hid).unwrap_or_default();
+        if let Some(&_peer_idx) = cfg.hid_map.get(hid_str) {
             let inner = &frame[ETH_HLEN + HID_HLEN..];
             forward_to_app(inner, sockets, cfg);
             return;

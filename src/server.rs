@@ -138,7 +138,7 @@ fn route_frame(frame: &[u8], sockets: &[RawSocket], cfg: &Config) {
         }
     };
 
-    let peer_idx = match cfg.hid_map.get(&*hid_str) {
+    let peer_idx = match cfg.hid_map.get(hid_str) {
         Some(&i) => i,
         None => {
             metrics::global()
