@@ -1,46 +1,43 @@
 {
-  "_comment": "evasion — client-side example config",
-
+  "_comment": "evasion \u2014 client-side example config",
   "logger": {
-    "level":  "info",
+    "level": "info",
     "driver": "console",
     "format": "text",
-    "async":  true
+    "async": true
   },
-
   "api": {
     "enabled": true,
     "address": "127.0.0.1",
-    "port":    8081,
-    "token":   "CHANGE_ME_STRONG_SECRET_TOKEN"
+    "port": 8081,
+    "token": "CHANGE_ME_STRONG_SECRET_TOKEN"
   },
-
   "interfaces": [
     {
-      "tag":           "lan",
-      "incoming":      "eth1",
-      "outgoing":      "eth0",
-      "gateway_mac":   "11:22:33:44:55:66",
+      "tag": "lan",
+      "incoming": "eth1",
+      "outgoing": "eth0",
+      "gateway_mac": "11:22:33:44:55:66",
       "fragment_size": 1400
     }
   ],
-
   "peers": [
     {
-      "hid":       "0102030405",
-      "address":   "198.51.100.1",
-      "rule":      "default",
+      "hid": "node1",
+      "address": "198.51.100.1",
+      "rule": "default",
       "interface": "lan"
     }
   ],
-
   "policy": [
     {
       "tag": "default",
       "outgoing": {
         "source": {
-          "subnets":   ["192.168.0.0/16"],
-          "strategy":  "round_robin"
+          "subnets": [
+            "192.168.0.0/16"
+          ],
+          "strategy": "round_robin"
         },
         "protocol": {
           "name": "udp",
@@ -49,7 +46,9 @@
       },
       "incoming": {
         "source": {
-          "subnets": ["0.0.0.0/0"]
+          "subnets": [
+            "0.0.0.0/0"
+          ]
         },
         "protocol": {
           "name": "udp",
@@ -58,11 +57,10 @@
       }
     }
   ],
-
   "fastpath": {
-    "mode":      "disabled",
+    "mode": "disabled",
     "zero_copy": false,
     "busy_poll": false,
-    "queues":    1
+    "queues": 1
   }
 }
