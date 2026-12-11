@@ -425,6 +425,22 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         });
     }
 
+    // Start management API server in background thread
+    {
+        let api_cfg = cfg.load();
+        let api_addr = api_cfg.api.address.clone();
+        let api_port = api_cfg.api.port;
+        let api_token = api_cfg.api.token.clone();
+        let (reload_tx, _reload_rx_api) = std::sync::mpsc::sync_channel(1);
+        let r_api = Arc::clone(&running);
+        match api::ApiServer::new(&api_addr, api_port, api_token, reload_tx) {
+            Ok(srv) => {
+                std::thread::spawn(move || srv.run(r_api));
+            }
+            Err(e) => log_warn!("api: failed to start: {}", e),
+        }
+    }
+
     // Start server or client
     match cfg_mode {
         Mode::Server => {
@@ -441,5 +457,5 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         }
     }
 
-    logger::flush();
+    logger::shutdown();
 }

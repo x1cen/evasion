@@ -492,6 +492,9 @@ fn build_config(j: JsonConfig, mode: Mode, path: &Path) -> Result<Config> {
     for jp in j.peers.unwrap_or_default() {
         let idx = peers.len();
         let peer = build_peer(jp, &policy, &interfaces)?;
+        if hid_map.contains_key(&peer.hid) {
+            return Err(Error::Config(format!("duplicate peer hid '{}'", peer.hid)));
+        }
         hid_map.insert(peer.hid.clone(), idx);
         peers.push(peer);
     }
@@ -741,16 +744,34 @@ fn build_peer(j: JsonPeer, policy: &[FirewallRule], interfaces: &[Interface]) ->
 
     let rule_tag = j.rule.clone().unwrap_or_default();
     let interface_tag = j.interface.clone().unwrap_or_default();
-    let rule_index = policy
-        .iter()
-        .position(|r| r.tag == rule_tag)
-        .map(|i| i as i32)
-        .unwrap_or(-1);
-    let interface_index = interfaces
-        .iter()
-        .position(|i| i.tag == interface_tag)
-        .map(|i| i as i32)
-        .unwrap_or(-1);
+    let rule_index = if rule_tag.is_empty() {
+        -1
+    } else {
+        policy
+            .iter()
+            .position(|r| r.tag == rule_tag)
+            .map(|i| i as i32)
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "peer references unknown policy rule '{}'",
+                    rule_tag
+                ))
+            })?
+    };
+    let interface_index = if interface_tag.is_empty() {
+        -1
+    } else {
+        interfaces
+            .iter()
+            .position(|i| i.tag == interface_tag)
+            .map(|i| i as i32)
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "peer references unknown interface '{}'",
+                    interface_tag
+                ))
+            })?
+    };
 
     let mut forwards = Vec::new();
     for jf in j.forwards.unwrap_or_default() {

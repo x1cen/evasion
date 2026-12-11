@@ -180,9 +180,9 @@ impl RotatingFile {
 
     fn write(&mut self, data: &[u8]) {
         let _ = self.current.write_all(data);
+        let _ = self.current.flush();
         self.written += data.len() as u64;
         if self.max_bytes > 0 && self.written >= self.max_bytes {
-            let _ = self.current.flush();
             self.rotate();
         }
     }
