@@ -28,7 +28,7 @@
   ],
   "peers": [
     {
-      "hid": "servernode1",
+      "hid": "servernode",
       "address": "10.0.0.2",
       "rule": "default",
       "interface": "wan"

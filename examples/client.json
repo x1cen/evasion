@@ -23,7 +23,7 @@
   ],
   "peers": [
     {
-      "hid": "servernode1",
+      "hid": "servernode",
       "address": "198.51.100.1",
       "rule": "default",
       "interface": "lan"
