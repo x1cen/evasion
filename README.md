@@ -1,5 +1,9 @@
 # evasion
 
+<p align="center">
+  <img src="assets/logo.png" width="200" alt="evasion logo">
+</p>
+
 A high-performance Linux packet injection and tunneling tool written in Rust.
 
 Operates at L2 via AF_PACKET raw sockets. Supports multi-peer routing, IP fragmentation,
@@ -261,6 +265,32 @@ Runs on `127.0.0.1` by default. All endpoints require `Authorization: Bearer <to
                  │  build/frag│  lock-free buf │
                  └────────────┴────────────────┘
 ```
+
+---
+
+## Donations & Support
+
+If you find evasion useful and want to support development:
+
+* **TON / GRAM**:
+  ```
+  UQCyGgaTKVc4U2db4fO6T2HlhEcRjDrCzQudpLjRdOYnAlye
+  ```
+
+* **USDT (BEP-20) / ETH**:
+  ```
+  0xfB7e73F63C3A22BcbffF5A9f5452D9f6c95a2772
+  ```
+
+* **BTC**:
+  ```
+  bc1qr4njyyu9a3w5lckhlws68xrfy0d0dy7vdfy2qa
+  ```
+
+* **TRX**:
+  ```
+  TNaktPgTmzpz8LUYexmTY9Tfi5yK6JLbVp
+  ```
 
 ---
 
