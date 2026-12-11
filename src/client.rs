@@ -130,7 +130,7 @@ fn process_rx_frame(frame: &[u8], sockets: &[RawSocket], cfg: &Config) {
         return;
     }
 
-    if frame.len() > ETH_HLEN + HID_LEN {
+    if frame.len() >= ETH_HLEN + HID_HLEN {
         let hid = &frame[ETH_HLEN..ETH_HLEN + HID_LEN];
         let hid_str = std::str::from_utf8(hid).unwrap_or_default();
         if let Some(&_peer_idx) = cfg.hid_map.get(hid_str) {
