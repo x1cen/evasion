@@ -175,11 +175,17 @@ jobs:
         with:
           path: dist/
 
-      - name: Flatten dist/
+      - name: Collect binaries
         run: |
-          find dist/ -type f -exec mv {} dist/ \; 2>/dev/null || true
-          find dist/ -empty -type d -delete 2>/dev/null || true
-          ls -lh dist/
+          mkdir -p release/
+          for d in dist/*/; do
+            name=$(basename "$d")
+            src="$d/$name"
+            if [ -f "$src" ]; then
+              cp "$src" "release/$name"
+            fi
+          done
+          ls -lh release/
 
       - name: Create release tag
         run: |
@@ -203,5 +209,5 @@ jobs:
           name: v${{ inputs.version }}
           body: ${{ steps.notes.outputs.text }}
           prerelease: ${{ inputs.pre_release }}
-          files: dist/*
+          files: release/*
           fail_on_unmatched_files: false
