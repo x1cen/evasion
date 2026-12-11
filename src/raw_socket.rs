@@ -219,18 +219,10 @@ impl RawSocket {
             });
         }
         for iov in &mut iovs {
-            hdrs.push(libc::mmsghdr {
-                msg_hdr: libc::msghdr {
-                    msg_name: std::ptr::null_mut(),
-                    msg_namelen: 0,
-                    msg_iov: iov as *mut _,
-                    msg_iovlen: 1,
-                    msg_control: std::ptr::null_mut(),
-                    msg_controllen: 0,
-                    msg_flags: 0,
-                },
-                msg_len: 0,
-            });
+            let mut hdr: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_hdr.msg_iov = iov as *mut _;
+            hdr.msg_hdr.msg_iovlen = 1;
+            hdrs.push(hdr);
         }
 
         let sent = unsafe {
@@ -238,7 +230,7 @@ impl RawSocket {
                 self.fd,
                 hdrs.as_mut_ptr(),
                 count as libc::c_uint,
-                libc::MSG_DONTWAIT as libc::c_int,
+                libc::MSG_DONTWAIT as _,
             )
         };
         if sent < 0 {
@@ -284,18 +276,10 @@ impl RawSocket {
             });
         }
         for iov in &mut iovs {
-            hdrs.push(libc::mmsghdr {
-                msg_hdr: libc::msghdr {
-                    msg_name: std::ptr::null_mut(),
-                    msg_namelen: 0,
-                    msg_iov: iov as *mut _,
-                    msg_iovlen: 1,
-                    msg_control: std::ptr::null_mut(),
-                    msg_controllen: 0,
-                    msg_flags: 0,
-                },
-                msg_len: 0,
-            });
+            let mut hdr: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_hdr.msg_iov = iov as *mut _;
+            hdr.msg_hdr.msg_iovlen = 1;
+            hdrs.push(hdr);
         }
 
         let rcvd = unsafe {
@@ -303,7 +287,7 @@ impl RawSocket {
                 self.fd,
                 hdrs.as_mut_ptr(),
                 count as libc::c_uint,
-                libc::MSG_DONTWAIT as libc::c_int,
+                libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
             )
         };
