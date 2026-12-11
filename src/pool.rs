@@ -107,15 +107,16 @@ impl Pool {
                 log_error!("pool: double free of buffer {}", idx);
                 return;
             }
-            let new = cur + 1;
+            // Write slot BEFORE CAS so alloc cannot observe an uninitialised entry.
+            // A Release fence ensures the write is visible to any thread that
+            // subsequently reads top via an Acquire load after the CAS succeeds.
+            unsafe { std::ptr::write_volatile(self.free_stack.add(cur as usize), idx) };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             if self
                 .top
-                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                unsafe {
-                    *self.free_stack.add(cur as usize) = idx;
-                }
                 return;
             }
             std::hint::spin_loop();

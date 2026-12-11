@@ -372,6 +372,8 @@ pub fn init(settings: &LoggerSettings) {
 
     if settings.r#async {
         let (tx, rx) = bounded::<Record>(RING_CAP);
+        // Set G_SENDER so emit() can bypass the mutex on the hot path.
+        G_SENDER.set(tx.clone()).ok();
         let handle = {
             let sw = sync_writer;
             thread::Builder::new()

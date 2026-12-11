@@ -233,8 +233,14 @@ impl RawSocket {
             });
         }
 
-        let sent =
-            unsafe { libc::sendmmsg(self.fd, hdrs.as_mut_ptr(), count as u32, libc::MSG_DONTWAIT) };
+        let sent = unsafe {
+            libc::sendmmsg(
+                self.fd,
+                hdrs.as_mut_ptr(),
+                count as libc::c_uint,
+                libc::MSG_DONTWAIT as libc::c_int,
+            )
+        };
         if sent < 0 {
             let e = std::io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::EAGAIN) {
@@ -296,8 +302,8 @@ impl RawSocket {
             libc::recvmmsg(
                 self.fd,
                 hdrs.as_mut_ptr(),
-                count as u32,
-                libc::MSG_DONTWAIT,
+                count as libc::c_uint,
+                libc::MSG_DONTWAIT as libc::c_int,
                 std::ptr::null_mut(),
             )
         };
