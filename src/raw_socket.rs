@@ -299,10 +299,14 @@ impl RawSocket {
             return Err(Error::Socket(format!("recvmmsg: {}", e)));
         }
 
-        // Trim each buffer to actual received length
+        // Set each buffer's length to actual received bytes.
+        // Spare capacity is preserved so callers can resize back to full capacity for reuse.
         for i in 0..rcvd as usize {
             let len = hdrs[i].msg_len as usize;
-            bufs[i].truncate(len);
+            let cap = bufs[i].capacity();
+            unsafe {
+                bufs[i].set_len(len.min(cap));
+            }
         }
         Ok(rcvd as usize)
     }

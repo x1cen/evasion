@@ -185,14 +185,23 @@ fn cmd_gen_hid(count: u32) {
             // use /dev/urandom for cryptographic randomness
             let rand_byte = {
                 let mut b = [0u8; 1];
-                // getrandom syscall
                 unsafe {
-                    libc::syscall(
-                        libc::SYS_getrandom,
-                        b.as_mut_ptr() as *mut libc::c_void,
-                        1usize,
-                        0u32,
-                    );
+                    loop {
+                        let r = libc::syscall(
+                            libc::SYS_getrandom,
+                            b.as_mut_ptr() as *mut libc::c_void,
+                            1usize,
+                            0u32,
+                        );
+                        if r == 1 {
+                            break;
+                        }
+                        if r < 0
+                            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                        {
+                            break;
+                        }
+                    }
                 }
                 b[0]
             };
@@ -363,7 +372,6 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         }
         libc::signal(libc::SIGINT, handler as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, handler as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
     {
         let r = Arc::clone(&running);

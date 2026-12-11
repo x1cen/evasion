@@ -271,7 +271,9 @@ pub fn build_icmp(
 ) -> usize {
     let pl_len = payload.len();
     let total = ETH_HLEN + IP_HLEN + ICMP_HLEN + pl_len;
-    assert!(total <= buf.len(), "build_icmp: buf too small");
+    if total > buf.len() {
+        return 0;
+    }
 
     write_eth(&mut buf[..ETH_HLEN], src_mac, dst_mac);
     write_ip(
