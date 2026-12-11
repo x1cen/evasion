@@ -831,7 +831,7 @@ fn detect_iface_mac(name: &str) -> Option<[u8; 6]> {
             bytes.as_ptr() as *const libc::c_char,
             len,
         ));
-        let r = libc::ioctl(fd, libc::SIOCGIFHWADDR, &mut ifr as *mut _);
+        let r = libc::ioctl(fd, libc::SIOCGIFHWADDR as _, &mut ifr as *mut _);
         libc::close(fd);
         if r < 0 {
             return None;
@@ -860,7 +860,7 @@ fn detect_iface_index(name: &str) -> Option<i32> {
             bytes.as_ptr() as *const libc::c_char,
             len,
         ));
-        let r = libc::ioctl(fd, libc::SIOCGIFINDEX, &mut ifr as *mut _);
+        let r = libc::ioctl(fd, libc::SIOCGIFINDEX as _, &mut ifr as *mut _);
         libc::close(fd);
         if r < 0 {
             return None;
