@@ -1,10 +1,12 @@
 //! Raw Ethernet/IP/TCP/UDP/ICMP packet builder.
 //!
-//! All builders write into caller-supplied byte slices — zero heap allocation
-//! on the hot path.  Fragmentation helpers lay every fragment contiguously
-//! inside a single buffer so they can be flushed with one sendmmsg(2) call.
+//! All single-frame builders write into caller-supplied byte slices with zero
+//! heap allocation on the hot path. Fragmentation helpers lay every fragment
+//! contiguously inside a caller-supplied buffer.
 
-use crate::config::random_u32;
+#![allow(dead_code)] // Retained building blocks for dataplane packet crafting (Plan 022)
+
+use crate::rng::random_u32;
 use std::sync::atomic::{AtomicI32, AtomicU16, AtomicU32, Ordering};
 
 // ---- wire constants ----
@@ -39,9 +41,9 @@ pub enum TcpPolicy {
 }
 
 static G_TCP_POLICY: AtomicI32 = AtomicI32::new(0);
-static G_TCP_SEQ_BASE: AtomicU32 = AtomicU32::new(0x12345678);
-static G_TCP_ACK_BASE: AtomicU32 = AtomicU32::new(0x87654321);
-static G_TCP_SEQ_WALK: AtomicU32 = AtomicU32::new(0x12345678);
+static G_TCP_SEQ_BASE: AtomicU32 = AtomicU32::new(0x1234_5678);
+static G_TCP_ACK_BASE: AtomicU32 = AtomicU32::new(0x8765_4321);
+static G_TCP_SEQ_WALK: AtomicU32 = AtomicU32::new(0x1234_5678);
 
 pub fn set_tcp_policy(mode: TcpPolicy, base_seq: u32, base_ack: u32) {
     G_TCP_POLICY.store(mode as i32, Ordering::Relaxed);
@@ -72,6 +74,7 @@ static G_ICMP_SEQ: AtomicU16 = AtomicU16::new(0);
 fn next_ip_id() -> u16 {
     G_IP_ID.fetch_add(1, Ordering::Relaxed)
 }
+
 fn next_icmp_seq() -> u16 {
     G_ICMP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
@@ -94,7 +97,7 @@ pub fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn tcp_udp_checksum(src_ip: u32, dst_ip: u32, proto: u8, segment: &[u8]) -> u16 {
+pub fn tcp_udp_checksum(src_ip: u32, dst_ip: u32, proto: u8, segment: &[u8]) -> u16 {
     // pseudo-header: src(4) dst(4) zero(1) proto(1) len(2)
     let len = segment.len() as u16;
     let mut pseudo = [0u8; 12];
@@ -119,7 +122,13 @@ fn tcp_udp_checksum(src_ip: u32, dst_ip: u32, proto: u8, segment: &[u8]) -> u16 
     while sum >> 16 != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    !(sum as u16)
+    let csum = !(sum as u16);
+    // RFC 768: a computed UDP checksum of 0x0000 MUST be transmitted as 0xFFFF.
+    if proto == IPPROTO_UDP && csum == 0 {
+        0xFFFF
+    } else {
+        csum
+    }
 }
 
 // ---- Ethernet header ----
@@ -147,7 +156,7 @@ fn write_ip(
     buf[1] = 0x00; // DSCP/ECN
     buf[2..4].copy_from_slice(&total_len.to_be_bytes());
     buf[4..6].copy_from_slice(&ip_id.to_be_bytes());
-    let frag_field = frag_off | if more_frags { 0x2000 } else { 0 };
+    let frag_field = (frag_off & 0x1FFF) | if more_frags { 0x2000 } else { 0 };
     buf[6..8].copy_from_slice(&frag_field.to_be_bytes());
     buf[8] = 64; // TTL
     buf[9] = proto;
@@ -173,7 +182,14 @@ pub fn build_tcp(
     payload: &[u8],
 ) -> usize {
     let pl_len = payload.len();
-    let total = ETH_HLEN + IP_HLEN + TCP_HLEN + pl_len;
+    let ip_total = match IP_HLEN
+        .checked_add(TCP_HLEN)
+        .and_then(|v| v.checked_add(pl_len))
+    {
+        Some(v) if v <= u16::MAX as usize => v,
+        _ => return 0,
+    };
+    let total = ETH_HLEN + ip_total;
     if total > buf.len() {
         return 0;
     }
@@ -186,7 +202,7 @@ pub fn build_tcp(
         src_ip,
         dst_ip,
         IPPROTO_TCP,
-        (IP_HLEN + TCP_HLEN + pl_len) as u16,
+        ip_total as u16,
         next_ip_id(),
         0,
         false,
@@ -225,7 +241,14 @@ pub fn build_udp(
     payload: &[u8],
 ) -> usize {
     let pl_len = payload.len();
-    let total = ETH_HLEN + IP_HLEN + UDP_HLEN + pl_len;
+    let ip_total = match IP_HLEN
+        .checked_add(UDP_HLEN)
+        .and_then(|v| v.checked_add(pl_len))
+    {
+        Some(v) if v <= u16::MAX as usize => v,
+        _ => return 0,
+    };
+    let total = ETH_HLEN + ip_total;
     if total > buf.len() {
         return 0;
     }
@@ -236,7 +259,7 @@ pub fn build_udp(
         src_ip,
         dst_ip,
         IPPROTO_UDP,
-        (IP_HLEN + UDP_HLEN + pl_len) as u16,
+        ip_total as u16,
         next_ip_id(),
         0,
         false,
@@ -270,7 +293,14 @@ pub fn build_icmp(
     payload: &[u8],
 ) -> usize {
     let pl_len = payload.len();
-    let total = ETH_HLEN + IP_HLEN + ICMP_HLEN + pl_len;
+    let ip_total = match IP_HLEN
+        .checked_add(ICMP_HLEN)
+        .and_then(|v| v.checked_add(pl_len))
+    {
+        Some(v) if v <= u16::MAX as usize => v,
+        _ => return 0,
+    };
+    let total = ETH_HLEN + ip_total;
     if total > buf.len() {
         return 0;
     }
@@ -281,7 +311,7 @@ pub fn build_icmp(
         src_ip,
         dst_ip,
         IPPROTO_ICMP,
-        (IP_HLEN + ICMP_HLEN + pl_len) as u16,
+        ip_total as u16,
         next_ip_id(),
         0,
         false,
@@ -313,8 +343,8 @@ pub struct FrameView {
 }
 
 /// Build IP-fragmented TCP frames into `buf`.
-/// Returns the list of (offset, len) views.
-/// `buf` must be at least `PKT_MAX_FRAGS * fragment_size` bytes.
+/// Returns an empty `Vec` if `fragment_size` is invalid, payload exceeds IPv4
+/// limits, or `buf` / `PKT_MAX_FRAGS` is insufficient.
 #[allow(clippy::too_many_arguments)]
 pub fn build_tcp_fragments(
     buf: &mut [u8],
@@ -387,14 +417,15 @@ fn build_fragments(
     let transport_hlen = match proto {
         IPPROTO_TCP => TCP_HLEN,
         IPPROTO_UDP => UDP_HLEN,
-        _ => 0,
+        _ => return Vec::new(),
     };
 
-    // Data that needs to be fragmented is the full transport segment
     let transport_payload = payload;
-    let total_transport = transport_hlen + transport_payload.len();
+    let total_transport = match transport_hlen.checked_add(transport_payload.len()) {
+        Some(v) if IP_HLEN + v <= u16::MAX as usize => v,
+        _ => return Vec::new(),
+    };
 
-    // If it fits in one frame, build directly
     let ip_mtu = (fragment_size as usize).saturating_sub(ETH_HLEN + IP_HLEN);
     if total_transport <= ip_mtu {
         let len = match proto {
@@ -421,11 +452,19 @@ fn build_fragments(
             ),
             _ => 0,
         };
+        if len == 0 {
+            return Vec::new();
+        }
         return vec![FrameView { offset: 0, len }];
     }
 
-    // Build the full transport segment first into a scratch area
-    let mut scratch = vec![0u8; transport_hlen + transport_payload.len()];
+    // IPv4 fragment offset is in 8-byte units; require at least one 8-byte chunk.
+    let max_data_per_frag = (ip_mtu / 8) * 8;
+    if max_data_per_frag == 0 {
+        return Vec::new();
+    }
+
+    let mut scratch = vec![0u8; total_transport];
     match proto {
         IPPROTO_TCP => {
             let (seq, ack) = tcp_seq_ack(transport_payload.len() as u16);
@@ -445,34 +484,39 @@ fn build_fragments(
         IPPROTO_UDP => {
             scratch[0..2].copy_from_slice(&src_port.to_be_bytes());
             scratch[2..4].copy_from_slice(&dst_port.to_be_bytes());
-            scratch[4..6]
-                .copy_from_slice(&((UDP_HLEN + transport_payload.len()) as u16).to_be_bytes());
+            scratch[4..6].copy_from_slice(&(total_transport as u16).to_be_bytes());
             scratch[6..8].copy_from_slice(&[0, 0]);
             scratch[UDP_HLEN..].copy_from_slice(transport_payload);
             let csum = tcp_udp_checksum(src_ip, dst_ip, IPPROTO_UDP, &scratch);
             scratch[6..8].copy_from_slice(&csum.to_be_bytes());
         }
-        _ => {}
+        _ => return Vec::new(),
     }
 
-    // Fragment the transport segment into 8-byte aligned chunks
-    // (IP frag_offset is in 8-byte units)
-    let max_data_per_frag = (ip_mtu / 8) * 8; // round down to 8-byte boundary
     let ip_id = next_ip_id();
     let mut views = Vec::new();
     let mut offset_8 = 0usize;
-    let mut buf_offset = 0;
+    let mut buf_offset = 0usize;
 
     let data = &scratch;
     let mut remaining = data.len();
-    let mut pos = 0;
+    let mut pos = 0usize;
 
     while remaining > 0 {
+        if views.len() >= PKT_MAX_FRAGS || (offset_8 / 8) > 0x1FFF {
+            return Vec::new();
+        }
         let chunk_len = remaining.min(max_data_per_frag);
         let more = remaining > chunk_len;
         let frame_len = ETH_HLEN + IP_HLEN + chunk_len;
+        let Some(end) = buf_offset.checked_add(frame_len) else {
+            return Vec::new();
+        };
+        if end > buf.len() {
+            return Vec::new();
+        }
 
-        let frame = &mut buf[buf_offset..buf_offset + frame_len];
+        let frame = &mut buf[buf_offset..end];
         write_eth(&mut frame[..ETH_HLEN], src_mac, dst_mac);
         write_ip(
             &mut frame[ETH_HLEN..ETH_HLEN + IP_HLEN],
@@ -494,7 +538,7 @@ fn build_fragments(
         pos += chunk_len;
         offset_8 += chunk_len;
         remaining -= chunk_len;
-        buf_offset += frame_len;
+        buf_offset = end;
     }
 
     views

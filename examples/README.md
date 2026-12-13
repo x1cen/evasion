@@ -70,7 +70,7 @@ evasion --mode server --config examples/server.json --log-level debug
 - `POST /reload` — hot-reload config
 - `POST /loglevel` — change log level: `{"level":"debug"}`
 
-All requests require: `Authorization: Bearer SECRET`
+All requests require: `Authorization: Bearer SECRET` (default `port` is `9090` when omitted).
 
 ---
 
@@ -103,7 +103,7 @@ All requests require: `Authorization: Bearer SECRET`
 ```json
 "peers": [
   {
-    "hid":       "0102030405",
+    "hid":       "servernode",
     "address":   "10.0.0.2",
     "rule":      "default",
     "interface": "wan",
@@ -116,7 +116,7 @@ All requests require: `Authorization: Bearer SECRET`
 
 | Field | Description |
 |---|---|
-| `hid` | 5-byte hex identifier (10 chars) — must be unique per peer |
+| `hid` | 10-character ASCII identifier (10 raw wire bytes; generate with `evasion gen-hid`) — must be unique per peer. Wire tunnel header is 16 bytes: `10B HID + 4B redirect IPv4 + 2B redirect port`. |
 | `address` | Peer IP address |
 | `rule` | Firewall rule tag |
 | `interface` | Interface tag |
