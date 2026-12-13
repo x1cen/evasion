@@ -1,28 +1,19 @@
-#![allow(dead_code, unused_imports)]
-
-mod config;
-mod error;
-#[macro_use]
-mod logger;
-mod api;
-mod client;
-mod fastpath;
-mod metrics;
-mod packet;
-mod pool;
-mod raw_socket;
-mod rcu;
-mod server;
-mod spoof_test;
-
-use clap::{Parser, Subcommand, ValueEnum};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::Duration;
 
-use crate::config::Mode;
+use clap::{Parser, Subcommand, ValueEnum};
+
+use evasion::{
+    api, client,
+    config::{self, Mode, HID_LEN},
+    fastpath, log_info, log_warn, logger, metrics, rcu, server,
+};
 
 // ── Subcommands ───────────────────────────────────────────────────────────────
 
@@ -59,9 +50,42 @@ enum Cmd {
         /// Management API address
         #[arg(short, long, default_value = "127.0.0.1:8080")]
         addr: String,
-        /// Bearer token
+        /// Bearer token (prefer EVASION_API_TOKEN or --token-file to avoid process-list exposure)
         #[arg(short, long)]
-        token: String,
+        token: Option<String>,
+        /// Read Bearer token from file
+        #[arg(long)]
+        token_file: Option<String>,
+        /// Fetch /metrics/json instead of Prometheus text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger a zero-downtime config hot-reload via the management API
+    Reload {
+        /// Management API address
+        #[arg(short, long, default_value = "127.0.0.1:8080")]
+        addr: String,
+        /// Bearer token (prefer EVASION_API_TOKEN or --token-file)
+        #[arg(short, long)]
+        token: Option<String>,
+        /// Read Bearer token from file
+        #[arg(long)]
+        token_file: Option<String>,
+    },
+    /// Change log level on a running instance via the management API
+    Loglevel {
+        /// Management API address
+        #[arg(short, long, default_value = "127.0.0.1:8080")]
+        addr: String,
+        /// Bearer token (prefer EVASION_API_TOKEN or --token-file)
+        #[arg(short, long)]
+        token: Option<String>,
+        /// Read Bearer token from file
+        #[arg(long)]
+        token_file: Option<String>,
+        /// New level: trace | debug | info | warn | error | fatal
+        #[arg(short, long)]
+        level: String,
     },
     /// Show fastpath / XDP feature status
     FastpathInfo,
@@ -98,6 +122,30 @@ struct Cli {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+fn format_iface_flags(flags_num: u32) -> String {
+    let mut flag_names = Vec::new();
+    if flags_num & (libc::IFF_UP as u32) != 0 {
+        flag_names.push("UP");
+    }
+    if flags_num & (libc::IFF_LOOPBACK as u32) != 0 {
+        flag_names.push("LOOPBACK");
+    }
+    if flags_num & (libc::IFF_POINTOPOINT as u32) != 0 {
+        flag_names.push("POINTOPOINT");
+    }
+    if flags_num & (libc::IFF_RUNNING as u32) != 0 {
+        flag_names.push("RUNNING");
+    }
+    if flags_num & (libc::IFF_MULTICAST as u32) != 0 {
+        flag_names.push("MULTICAST");
+    }
+    if flag_names.is_empty() {
+        "DOWN".to_string()
+    } else {
+        flag_names.join(",")
+    }
+}
+
 fn cmd_list_ifaces() {
     let entries = match std::fs::read_dir("/sys/class/net") {
         Ok(e) => e,
@@ -131,24 +179,7 @@ fn cmd_list_ifaces() {
             .trim()
             .to_string();
         let flags_num = u32::from_str_radix(flags_raw.trim_start_matches("0x"), 16).unwrap_or(0);
-        let mut flag_names = Vec::new();
-        if flags_num & 0x1 != 0 {
-            flag_names.push("UP");
-        }
-        if flags_num & 0x8 != 0 {
-            flag_names.push("LOOPBACK");
-        }
-        if flags_num & 0x10 != 0 {
-            flag_names.push("RUNNING");
-        }
-        if flags_num & 0x1000 != 0 {
-            flag_names.push("MULTICAST");
-        }
-        let flags_str = if flag_names.is_empty() {
-            "DOWN".to_string()
-        } else {
-            flag_names.join(",")
-        };
+        let flags_str = format_iface_flags(flags_num);
 
         let operstate = std::fs::read_to_string(format!("/sys/class/net/{}/operstate", name))
             .unwrap_or_default()
@@ -174,40 +205,60 @@ fn cmd_list_ifaces() {
     }
 }
 
-fn cmd_gen_hid(count: u32) {
-    // HID charset: printable ASCII 33-126, avoiding ambiguous chars (0/O, 1/l/I)
-    const CHARS: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ";
-    let len = crate::config::HID_LEN;
+const HID_CHARS: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ";
 
-    for _ in 0..count {
-        let mut hid = String::with_capacity(len);
-        for _ in 0..len {
-            // use /dev/urandom for cryptographic randomness
-            let rand_byte = {
-                let mut b = [0u8; 1];
-                unsafe {
-                    loop {
-                        let r = libc::syscall(
-                            libc::SYS_getrandom,
-                            b.as_mut_ptr() as *mut libc::c_void,
-                            1usize,
-                            0u32,
-                        );
-                        if r == 1 {
-                            break;
-                        }
-                        if r < 0
-                            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                        {
-                            break;
-                        }
-                    }
-                }
-                b[0]
-            };
-            hid.push(CHARS[rand_byte as usize % CHARS.len()] as char);
+fn getrandom_byte() -> std::io::Result<u8> {
+    let mut b = [0u8; 1];
+    loop {
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_getrandom,
+                b.as_mut_ptr() as *mut libc::c_void,
+                1usize,
+                0u32,
+            )
+        };
+        if r == 1 {
+            return Ok(b[0]);
         }
-        println!("{}", hid);
+        if r == 0 {
+            return Err(std::io::Error::other("getrandom returned 0 bytes"));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn generate_hid_from<F>(mut next_byte: F) -> std::io::Result<String>
+where
+    F: FnMut() -> std::io::Result<u8>,
+{
+    // Rejection sampling eliminates modulo bias: 256 - (256 % 54) = 216.
+    let alphabet_len = HID_CHARS.len();
+    let limit = (256 - (256 % alphabet_len)) as u8;
+    let mut hid = String::with_capacity(HID_LEN);
+    while hid.len() < HID_LEN {
+        let b = next_byte()?;
+        if b >= limit {
+            continue;
+        }
+        hid.push(HID_CHARS[(b as usize) % alphabet_len] as char);
+    }
+    Ok(hid)
+}
+
+fn cmd_gen_hid(count: u32) {
+    for _ in 0..count {
+        match generate_hid_from(getrandom_byte) {
+            Ok(hid) => println!("{}", hid),
+            Err(e) => {
+                eprintln!("evasion: getrandom failed: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
 }
 
@@ -228,51 +279,187 @@ fn cmd_check_config(path: &str, mode: &CliMode) {
     }
 }
 
-fn cmd_status(addr: &str, token: &str) {
-    let host = addr.to_string();
-    let req = format!(
-        "GET /status HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        host, token
-    );
+fn has_crlf(s: &str) -> bool {
+    s.contains('\r') || s.contains('\n')
+}
 
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
+fn resolve_cli_token(token: Option<String>, token_file: Option<String>) -> Result<String, String> {
+    if let Some(path) = token_file {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read token file '{}': {}", path, e))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("token file '{}' is empty", path));
+        }
+        return Ok(trimmed);
+    }
+    if let Ok(env_tok) = std::env::var("EVASION_API_TOKEN") {
+        let trimmed = env_tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Ok(trimmed);
+        }
+    }
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            return Ok(tok);
+        }
+    }
+    Err("missing Bearer token: pass --token-file, EVASION_API_TOKEN, or --token".into())
+}
 
-    let mut stream = match TcpStream::connect(&host) {
-        Ok(s) => s,
+fn parse_http_response(raw: &str) -> Result<(u16, String), String> {
+    let (head, body) = match raw.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, b.trim().to_string()),
+        None => (raw, String::new()),
+    };
+    let status_line = head
+        .lines()
+        .next()
+        .ok_or_else(|| "empty HTTP response".to_string())?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: '{}'", status_line))?;
+    Ok((code, body))
+}
+
+fn api_request(
+    addr: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    if has_crlf(addr) || has_crlf(token) || has_crlf(path) {
+        return Err("address, path, and token must not contain CR or LF".into());
+    }
+
+    let timeout = Duration::from_secs(5);
+    let sock_addr = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("invalid address '{}': {}", addr, e))?
+        .next()
+        .ok_or_else(|| format!("could not resolve '{}'", addr))?;
+
+    let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("cannot connect to {}: {}", addr, e))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("set_read_timeout: {}", e))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("set_write_timeout: {}", e))?;
+
+    let req = match body {
+        Some(b) => format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method,
+            path,
+            addr,
+            token,
+            b.len(),
+            b
+        ),
+        None => format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            method, path, addr, token
+        ),
+    };
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write error: {}", e))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("read error: {}", e))?;
+
+    parse_http_response(&resp)
+}
+
+fn cmd_status(addr: &str, token: Option<String>, token_file: Option<String>, json: bool) {
+    let tok = match resolve_cli_token(token, token_file) {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("cannot connect to {}: {}", host, e);
+            eprintln!("evasion: {}", e);
             std::process::exit(1);
         }
     };
-    stream.write_all(req.as_bytes()).ok();
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).ok();
 
-    // strip HTTP headers
-    if let Some(body_start) = resp.find("\r\n\r\n") {
-        println!("{}", resp[body_start + 4..].trim());
-    } else {
-        println!("{}", resp.trim());
+    match api_request(addr, &tok, "GET", "/status", None) {
+        Ok((200, body)) => println!("{}", body),
+        Ok((code, body)) => {
+            eprintln!("status failed (HTTP {}): {}", code, body);
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("evasion: {}", e);
+            std::process::exit(1);
+        }
     }
 
-    // also fetch metrics
-    let req2 = format!(
-        "GET /metrics HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        host, token
-    );
-    let mut stream2 = match TcpStream::connect(&host) {
-        Ok(s) => s,
+    let metrics_path = if json { "/metrics/json" } else { "/metrics" };
+    match api_request(addr, &tok, "GET", metrics_path, None) {
+        Ok((200, body)) => println!("\n{}", body),
+        Ok((code, body)) => {
+            eprintln!("metrics failed (HTTP {}): {}", code, body);
+            std::process::exit(1);
+        }
         Err(e) => {
-            eprintln!("cannot connect for metrics: {}", e);
-            return;
+            eprintln!("evasion: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_reload(addr: &str, token: Option<String>, token_file: Option<String>) {
+    let tok = match resolve_cli_token(token, token_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("evasion: {}", e);
+            std::process::exit(1);
         }
     };
-    stream2.write_all(req2.as_bytes()).ok();
-    let mut resp2 = String::new();
-    stream2.read_to_string(&mut resp2).ok();
-    if let Some(b) = resp2.find("\r\n\r\n") {
-        println!("\n{}", resp2[b + 4..].trim());
+    match api_request(addr, &tok, "POST", "/reload", None) {
+        Ok((200, body)) => println!("{}", body),
+        Ok((code, body)) => {
+            eprintln!("reload failed (HTTP {}): {}", code, body);
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("evasion: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_loglevel(addr: &str, token: Option<String>, token_file: Option<String>, level: &str) {
+    let Some(parsed) = logger::Level::parse_strict(level) else {
+        eprintln!(
+            "evasion: invalid log level '{}' (expected trace|debug|info|warn|error|fatal)",
+            level
+        );
+        std::process::exit(1);
+    };
+    let tok = match resolve_cli_token(token, token_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("evasion: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let payload = serde_json::json!({ "level": parsed.canonical_name() }).to_string();
+    match api_request(addr, &tok, "POST", "/loglevel", Some(&payload)) {
+        Ok((200, body)) => println!("{}", body),
+        Ok((code, body)) => {
+            eprintln!("loglevel failed (HTTP {}): {}", code, body);
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("evasion: {}", e);
+            std::process::exit(1);
+        }
     }
 }
 
@@ -281,7 +468,6 @@ fn cmd_status(addr: &str, token: &str) {
 fn main() {
     let cli = Cli::parse();
 
-    // Dispatch subcommands
     match cli.command {
         Some(Cmd::ListIfaces) => {
             cmd_list_ifaces();
@@ -295,8 +481,30 @@ fn main() {
             cmd_check_config(&config, &mode);
             return;
         }
-        Some(Cmd::Status { addr, token }) => {
-            cmd_status(&addr, &token);
+        Some(Cmd::Status {
+            addr,
+            token,
+            token_file,
+            json,
+        }) => {
+            cmd_status(&addr, token, token_file, json);
+            return;
+        }
+        Some(Cmd::Reload {
+            addr,
+            token,
+            token_file,
+        }) => {
+            cmd_reload(&addr, token, token_file);
+            return;
+        }
+        Some(Cmd::Loglevel {
+            addr,
+            token,
+            token_file,
+            level,
+        }) => {
+            cmd_loglevel(&addr, token, token_file, &level);
             return;
         }
         Some(Cmd::FastpathInfo) => {
@@ -317,6 +525,11 @@ fn main() {
             return;
         }
         None => {}
+    }
+
+    if cli.fastpath_info {
+        println!("fastpath: {}", fastpath::describe());
+        return;
     }
 
     // Legacy flat-flag mode: evasion --mode server --config ...
@@ -381,20 +594,30 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
                 r.store(false, Ordering::Release);
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         });
     }
 
+    // Periodic metrics reporter (ticks every 10s; checks shutdown every 1s)
     {
         let r = Arc::clone(&running);
+        let who = mode_str;
         std::thread::spawn(move || {
+            let mut reporter = metrics::Reporter::new();
+            let interval = Duration::from_secs(10);
             while r.load(Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                std::thread::sleep(Duration::from_secs(1));
+                if !r.load(Ordering::Acquire) {
+                    break;
+                }
+                reporter.tick(who, interval);
             }
         });
     }
 
-    // Hot-reload watcher (SIGHUP via flag)
+    let (reload_tx, reload_rx_api) = std::sync::mpsc::sync_channel::<()>(1);
+
+    // Hot-reload watcher (SIGHUP via flag + management API POST /reload)
     {
         let cfg2 = Arc::clone(&cfg);
         let path2 = config_path.clone();
@@ -408,7 +631,9 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         }
         std::thread::spawn(move || {
             while r2.load(Ordering::Acquire) {
-                if RELOAD_FLAG.swap(false, Ordering::AcqRel) {
+                let sighup_triggered = RELOAD_FLAG.swap(false, Ordering::AcqRel);
+                let api_triggered = reload_rx_api.try_recv().is_ok();
+                if sighup_triggered || api_triggered {
                     match config::load(Path::new(&path2), cfg_mode) {
                         Ok(new_cfg) => {
                             cfg2.swap(new_cfg);
@@ -420,24 +645,27 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
                         Err(e) => log_warn!("hot-reload failed: {}", e),
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(200));
             }
         });
     }
 
-    // Start management API server in background thread
+    // Start management API server in background thread (only when api.enabled is true)
     {
         let api_cfg = cfg.load();
-        let api_addr = api_cfg.api.address.clone();
-        let api_port = api_cfg.api.port;
-        let api_token = api_cfg.api.token.clone();
-        let (reload_tx, _reload_rx_api) = std::sync::mpsc::sync_channel(1);
-        let r_api = Arc::clone(&running);
-        match api::ApiServer::new(&api_addr, api_port, api_token, reload_tx) {
-            Ok(srv) => {
-                std::thread::spawn(move || srv.run(r_api));
+        if api_cfg.api.enabled {
+            let api_addr = api_cfg.api.address.clone();
+            let api_port = api_cfg.api.port;
+            let r_api = Arc::clone(&running);
+            match api::ApiServer::new(&api_addr, api_port, Arc::clone(&cfg), reload_tx) {
+                Ok(srv) => {
+                    std::thread::spawn(move || srv.run(r_api));
+                }
+                Err(e) => log_warn!("api: failed to start: {}", e),
             }
-            Err(e) => log_warn!("api: failed to start: {}", e),
+        } else {
+            drop(reload_tx);
+            log_info!("api: disabled by config");
         }
     }
 
@@ -446,16 +674,75 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         Mode::Server => {
             if let Err(e) = server::run(Arc::clone(&cfg), Arc::clone(&running)) {
                 eprintln!("evasion: server error: {}", e);
+                logger::shutdown();
                 std::process::exit(1);
             }
         }
         Mode::Client => {
             if let Err(e) = client::run(Arc::clone(&cfg), Arc::clone(&running)) {
                 eprintln!("evasion: client error: {}", e);
+                logger::shutdown();
                 std::process::exit(1);
             }
         }
     }
 
     logger::shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_iface_flags_uses_iff_running_0x40() {
+        assert_eq!(format_iface_flags(0x10), "POINTOPOINT");
+        assert_eq!(format_iface_flags(0x41), "UP,RUNNING");
+        assert_eq!(format_iface_flags(0), "DOWN");
+    }
+
+    #[test]
+    fn test_generate_hid_rejection_sampling_and_error_propagation() {
+        let mut seq = [216u8, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9].into_iter();
+        let hid = generate_hid_from(|| Ok(seq.next().unwrap())).unwrap();
+        assert_eq!(hid.len(), HID_LEN);
+        assert_eq!(hid.as_bytes(), &HID_CHARS[..HID_LEN]);
+
+        let err = generate_hid_from(|| Err(std::io::Error::other("rng blocked")));
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_crlf_and_http_response_parser() {
+        assert!(has_crlf("tok\r\nX-Injected: 1"));
+        assert!(!has_crlf("clean-token"));
+
+        assert_eq!(
+            parse_http_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK").unwrap(),
+            (200, "OK".to_string())
+        );
+        assert_eq!(
+            parse_http_response("HTTP/1.1 401 Unauthorized\r\n\r\nUnauthorized").unwrap(),
+            (401, "Unauthorized".to_string())
+        );
+    }
+
+    #[test]
+    fn test_cli_parses_reload_loglevel_and_status_json() {
+        let r = Cli::try_parse_from([
+            "evasion",
+            "reload",
+            "--addr",
+            "127.0.0.1:9090",
+            "--token",
+            "t",
+        ]);
+        assert!(r.is_ok());
+
+        let l = Cli::try_parse_from(["evasion", "loglevel", "--level", "debug", "--token", "t"]);
+        assert!(l.is_ok());
+
+        let s = Cli::try_parse_from(["evasion", "status", "--json", "--token", "t"]);
+        assert!(s.is_ok());
+    }
 }

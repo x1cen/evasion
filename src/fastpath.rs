@@ -1,8 +1,7 @@
 //! AF_XDP zero-copy fastpath (feature-gated, Linux ≥ 5.4).
 //!
-//! This module is compiled only when the `xdp` Cargo feature is enabled.
-//! Without the feature it exports a no-op stub so the rest of the codebase
-//! can reference `fastpath::available()` unconditionally.
+//! Currently a compile-time stub until real `TPACKET_V3` or `AF_XDP` linkage is
+//! implemented (see `plans/025-fastpath-strategy-spike.md`).
 
 #[cfg(not(feature = "xdp"))]
 pub mod stub {
@@ -19,28 +18,26 @@ pub use stub::*;
 
 #[cfg(feature = "xdp")]
 pub mod xdp_impl {
-    //! Minimal AF_XDP UMEM + socket wrapper.
-    //! Full implementation requires libbpf / libxdp linkage configured in build.rs.
+    //! Placeholder AF_XDP UMEM + socket wrapper (not yet wired to libbpf/libxdp).
 
-    use crate::{
-        error::{Error, Result},
-        log_error, log_info,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::error::{Error, Result};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     pub fn available() -> bool {
-        true
-    }
-    pub fn describe() -> &'static str {
-        "AF_XDP fastpath enabled"
+        false
     }
 
+    pub fn describe() -> &'static str {
+        "AF_XDP fastpath compiled as stub (not yet implemented; falling back to AF_PACKET)"
+    }
+
+    #[allow(dead_code)]
     pub struct XdpSocket {
-        // Placeholder — real fields require unsafe FFI into libbpf structs
         _fd: i32,
     }
 
+    #[allow(dead_code)]
     impl XdpSocket {
         pub fn open(_iface: &str, _queue: u32) -> Result<Self> {
             Err(Error::Socket(
@@ -56,3 +53,19 @@ pub mod xdp_impl {
 
 #[cfg(feature = "xdp")]
 pub use xdp_impl::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fastpath_stub_reports_unavailable() {
+        assert!(!available());
+        assert!(!describe().is_empty());
+        #[cfg(feature = "xdp")]
+        {
+            assert!(describe().contains("not yet implemented"));
+            assert!(XdpSocket::open("lo", 0).is_err());
+        }
+    }
+}

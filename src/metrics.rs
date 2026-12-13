@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---- global counters ----
@@ -45,11 +46,7 @@ pub struct Metrics {
     pub reloads_hot: AtomicU64,
     pub reloads_hard: AtomicU64,
 
-    // Log counters
-    pub log_emitted: AtomicU64,
-    pub log_dropped: AtomicU64,
-
-    // Start time as UNIX nanos (set once at startup)
+    // Start time as UNIX nanos (kept for legacy callers; snapshot uses monotonic START_INSTANT)
     pub uptime_start_ns: AtomicU64,
 }
 
@@ -88,17 +85,17 @@ impl Metrics {
             sendto_calls: zero!(),
             reloads_hot: zero!(),
             reloads_hard: zero!(),
-            log_emitted: zero!(),
-            log_dropped: zero!(),
             uptime_start_ns: AtomicU64::new(0),
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn inc(&self, counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn add(&self, counter: &AtomicU64, n: u64) {
         counter.fetch_add(n, Ordering::Relaxed);
@@ -134,20 +131,12 @@ impl Metrics {
             sendto_calls: load(&self.sendto_calls),
             reloads_hot: load(&self.reloads_hot),
             reloads_hard: load(&self.reloads_hard),
-            uptime_ns: {
-                let start_ns = self.uptime_start_ns.load(Ordering::Relaxed);
-                if start_ns == 0 {
-                    0
-                } else {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0)
-                        .saturating_sub(start_ns)
-                }
-            },
-            log_emitted: load(&self.log_emitted),
-            log_dropped: load(&self.log_dropped),
+            uptime_ns: START_INSTANT
+                .get()
+                .map(|t| t.elapsed().as_nanos() as u64)
+                .unwrap_or(0),
+            log_emitted: crate::logger::G_EMITTED.load(Ordering::Relaxed),
+            log_dropped: crate::logger::G_DROPPED.load(Ordering::Relaxed),
         }
     }
 
@@ -176,12 +165,9 @@ impl Metrics {
     }
 }
 
-// SAFETY: all fields are AtomicU64 (Send + Sync)
-unsafe impl Sync for Metrics {}
-unsafe impl Send for Metrics {}
-
 // Global singleton
 static METRICS: Metrics = Metrics::new_zeroed();
+static START_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 pub fn global() -> &'static Metrics {
     &METRICS
@@ -189,6 +175,7 @@ pub fn global() -> &'static Metrics {
 
 /// Call once at startup to record the process start time.
 pub fn init() {
+    let _ = START_INSTANT.set(Instant::now());
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -233,6 +220,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    #[allow(dead_code)]
     pub fn uptime_secs(&self) -> f64 {
         self.uptime_ns as f64 / 1e9
     }
@@ -255,12 +243,15 @@ impl Snapshot {
         out.push_str(&gauge!(drop_parse));
         out.push_str(&gauge!(drop_pool));
         out.push_str(&gauge!(drop_send));
+        out.push_str(&gauge!(drop_oversize));
         out.push_str(&gauge!(drop_send_enobufs));
         out.push_str(&gauge!(drop_send_eagain));
         out.push_str(&gauge!(drop_send_emsgsize));
         out.push_str(&gauge!(drop_send_enetdown));
         out.push_str(&gauge!(drop_send_eperm));
         out.push_str(&gauge!(drop_send_other));
+        out.push_str(&gauge!(recvmmsg_calls));
+        out.push_str(&gauge!(sendmmsg_calls));
         out.push_str(&gauge!(reloads_hot));
         out.push_str(&gauge!(reloads_hard));
         out.push_str(&gauge!(log_emitted));
@@ -274,6 +265,12 @@ impl Snapshot {
 pub struct Reporter {
     last_emit: Instant,
     last_snap: Snapshot,
+}
+
+impl Default for Reporter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Reporter {
@@ -323,6 +320,7 @@ impl Reporter {
 
 // ---- formatting helpers ----
 
+#[allow(dead_code)]
 pub fn format_bytes(n: u64) -> String {
     if n >= 1_000_000_000 {
         format!("{:.2} GB", n as f64 / 1e9)
@@ -357,10 +355,29 @@ pub fn format_rate(pps: f64) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_duration(ns: u64) -> String {
     let secs = ns / 1_000_000_000;
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_snapshot_reads_logger_counters_and_monotonic_uptime() {
+        init();
+        std::thread::sleep(Duration::from_millis(2));
+        crate::logger::G_EMITTED.fetch_add(1, Ordering::Relaxed);
+        let snap = global().snapshot();
+        assert!(snap.uptime_ns > 0, "monotonic uptime should be positive");
+        assert!(
+            snap.log_emitted >= 1,
+            "snapshot must mirror logger::G_EMITTED"
+        );
+    }
 }

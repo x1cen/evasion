@@ -13,24 +13,22 @@ policy-based filtering, and hot config reload — all without stopping traffic.
 
 ## Features
 
-- **L2 raw sockets** — AF_PACKET, bypass kernel TCP/IP stack
-- **Multi-peer routing** — O(1) HID-based dispatch, up to 65 k peers
-- **Packet crafting** — Ethernet / IP / TCP / UDP / ICMP, custom TTL, seq, flags
-- **IP fragmentation** — automatic MTU-aware splitting on send
-- **Policy engine** — per-tag allow/deny rules, protocol and port filters
-- **Source spoofing** — round-robin or random selection from subnet pools
-- **Lock-free memory pool** — fixed-size buffer recycling, zero allocation on fast path
-- **Async ring logger** — MPSC channel, drop-on-full, file rotation
-- **Hot reload** — SIGHUP swaps config atomically via RCU, zero downtime
-- **Management API** — HTTP/1.1 on loopback, Bearer token, metrics + reload endpoints
-- **AF_XDP stub** — opt-in `xdp` feature flag for zero-copy fast path (kernel ≥ 5.10)
+- **L2 raw sockets** — `AF_PACKET` (`recvmmsg` batching, `PACKET_OUTGOING` self-echo filtering), dual-NIC `incoming`/`outgoing` support
+- **Multi-peer routing** — O(1) `[u8; 10]` HID-based dispatch
+- **Packet crafting & fragmentation** — Ethernet / IP / TCP / UDP / ICMP builders + MTU-aware fragmentation *(building blocks in `src/packet.rs`, scheduled for dataplane v2)*
+- **Policy & source pools** — CIDR source pools with exclusions/deduplication and per-tag rules *(parsed/validated in `src/config.rs`, scheduled for dataplane v2)*
+- **Lock-free memory pool** — fixed-size slab buffer recycling via `crossbeam-channel`
+- **Async ring logger** — bounded MPSC channel, batched flushes, `0600` + `O_NOFOLLOW` file rotation
+- **Hot reload** — `SIGHUP` or `POST /reload` swaps config & API token atomically, zero downtime
+- **Management API** — HTTP/1.1 on loopback, Bearer token, `/status`, `/metrics`, `/metrics/json`, `/reload`, `/loglevel`
+- **AF_XDP stub** — opt-in `xdp` feature flag *(compile-time stub; not yet wired to libbpf)*
 
 ---
 
 ## Requirements
 
-- Linux kernel ≥ 4.11 (AF_PACKET + BPF)
-- Rust 1.75+
+- Linux kernel ≥ 4.11 (`AF_PACKET` + BPF; ≥ 4.20 for in-kernel `PACKET_IGNORE_OUTGOING`)
+- Rust 1.82+
 - Root or `CAP_NET_RAW` capability
 
 ---
@@ -44,7 +42,7 @@ cargo build
 # release (LTO, stripped)
 cargo build --release
 
-# with AF_XDP fast path (kernel ≥ 5.10, libbpf-dev required)
+# with AF_XDP stub feature
 cargo build --release --features xdp
 ```
 
@@ -134,21 +132,34 @@ INFO config loaded: mode=Server peers=2 policy_rules=2 interfaces=1
 Fetch live status and metrics from a running evasion instance via its management API.
 
 ```bash
-evasion status --addr 127.0.0.1:8080 --token <token>
+EVASION_API_TOKEN=<token> evasion status --addr 127.0.0.1:8080
+evasion status --addr 127.0.0.1:8080 --token-file /etc/evasion/api.token --json
 ```
 
 ```
 Options:
-  -a, --addr <ADDR>    Management API address [default: 127.0.0.1:8080]
-  -t, --token <TOKEN>  Bearer token (required)
+  -a, --addr <ADDR>            Management API address [default: 127.0.0.1:8080]
+  -t, --token <TOKEN>          Bearer token (prefer EVASION_API_TOKEN or --token-file)
+      --token-file <PATH>      Read Bearer token from file
+      --json                   Fetch /metrics/json instead of Prometheus text
 ```
 
-Prints `/status` (uptime) followed by all `/metrics` counters.
+Prints `/status` (uptime) followed by `/metrics` (or `/metrics/json` with `--json`). Note that `api.port` defaults to `9090` if omitted in config (the example configs use `8080`/`8081`).
+
+---
+
+#### `reload` & `loglevel`
+Trigger a hot config reload or change log verbosity at runtime via the management API:
+
+```bash
+EVASION_API_TOKEN=<token> evasion reload --addr 127.0.0.1:8080
+EVASION_API_TOKEN=<token> evasion loglevel --addr 127.0.0.1:8080 --level debug
+```
 
 ---
 
 #### `fastpath-info`
-Show whether the AF_XDP fastpath is compiled in and available.
+Show whether the AF_XDP fastpath feature is compiled in.
 
 ```bash
 evasion fastpath-info
@@ -157,7 +168,7 @@ evasion fastpath-info
 ```
 fastpath: AF_XDP fastpath not compiled (enable feature 'xdp')
 # or, when compiled with --features xdp:
-fastpath: AF_XDP fastpath available (zero-copy=true busy-poll=false queues=4)
+fastpath: AF_XDP fastpath compiled as stub (not yet implemented; falling back to AF_PACKET)
 ```
 
 ---
@@ -180,14 +191,12 @@ See [`examples/`](examples/) for annotated server and client configs.
 
 | Key | Description |
 |-----|-------------|
-| `mode` | `"client"` or `"server"` |
-| `interfaces` | Network interfaces (incoming / outgoing) |
-| `peers` | Remote peers with HID, address, rule tag |
-| `policy` | Filtering rules — allow/deny by protocol, port, direction |
-| `source` | Source IP/port pool for spoofing |
-| `logger` | Log level, driver, file, rotation |
-| `api` | Management HTTP server settings |
-| `fastpath` | AF_XDP options (requires `xdp` feature) |
+| `interfaces` | Network interfaces (`incoming`, `outgoing`, `gateway_mac`, `fragment_size`) |
+| `peers` | Remote peers with 10-char ASCII `hid`, `address`, `rule`, `interface`, `forwards` |
+| `policy` | Named rules with `outgoing` / `incoming` source CIDR pools and protocol options |
+| `logger` | Log level, driver, file, format, rotation, async mode |
+| `api` | Management HTTP server settings (`enabled`, `address`, `port`, `token`) |
+| `fastpath` | AF_XDP options (stub; requires `xdp` feature) |
 
 ### Logger
 
@@ -217,28 +226,46 @@ See [`examples/`](examples/) for annotated server and client configs.
 ```json
 "policy": [
   {
-    "tag":      "default",
-    "action":   "allow",
-    "proto":    "udp",
-    "dst_port": null
+    "tag": "default",
+    "outgoing": {
+      "source": {
+        "subnets": ["10.0.0.0/8"],
+        "strategy": "round_robin",
+        "exclude_private": false
+      },
+      "protocol": {
+        "name": "udp",
+        "options": {}
+      }
+    },
+    "incoming": {
+      "source": {
+        "subnets": ["0.0.0.0/0"]
+      },
+      "protocol": {
+        "name": "udp",
+        "options": {}
+      }
+    }
   }
 ]
 ```
 
-Rules are matched top-down by `tag`. A peer references a rule via its `rule` field.
+A peer references a rule via its `rule` field. Policy rules are validated at load/reload time (see `examples/server.json` for TCP flag and sequence options).
 
 ---
 
 ## Management API
 
-Runs on `127.0.0.1` by default. All endpoints require `Authorization: Bearer <token>`.
+Runs on `127.0.0.1:9090` by default when `api.enabled` is `true`. All endpoints require `Authorization: Bearer <token>` (rotated live on hot reload).
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/status` | JSON: uptime, counters, log level |
-| `POST` | `/reload` | Hot-reload config from disk |
-| `POST` | `/loglevel` | Change log level at runtime |
-| `GET` | `/metrics` | Prometheus-style counters |
+| `GET` | `/status` | Plain text: `OK uptime=<N>s` |
+| `GET` | `/metrics` | Prometheus text counters (`text/plain; version=0.0.4`) |
+| `GET` | `/metrics/json` | JSON metrics snapshot (`application/json`) |
+| `POST` | `/reload` | Queue config hot-reload from disk |
+| `POST` | `/loglevel` | Change log level at runtime (`{"level":"debug"}`) |
 
 ---
 
