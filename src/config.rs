@@ -1,6 +1,6 @@
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -10,19 +10,13 @@ pub use crate::packet::HID_HLEN;
 use crate::rng::random_u32;
 
 // ---- capacity constants ----
-#[allow(dead_code)]
 pub const MAX_SOURCE_BLOCKS: usize = 4096;
-#[allow(dead_code)]
 pub const MAX_SOURCE_PORTS: usize = 64;
 #[allow(dead_code)]
 pub const MAX_PROVIDERS: usize = 8;
-#[allow(dead_code)]
 pub const MAX_PEERS: usize = 4096;
-#[allow(dead_code)]
 pub const MAX_FORWARDERS_PER_PEER: usize = 16;
-#[allow(dead_code)]
 pub const MAX_FIREWALL_RULES: usize = 32;
-#[allow(dead_code)]
 pub const MAX_INTERFACES: usize = 16;
 pub const HID_LEN: usize = 10;
 #[allow(dead_code)]
@@ -30,6 +24,7 @@ pub const HID_HASH_SIZE: usize = 16384;
 pub const DEFAULT_FRAGMENT_SIZE: u16 = 1400;
 
 const MAX_PROVIDER_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const PLACEHOLDER_API_TOKEN: &str = "CHANGE_ME_STRONG_SECRET_TOKEN";
 
 // ---- mode ----
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,16 +33,146 @@ pub enum Mode {
     Server,
 }
 
-// ---- raw JSON shapes (serde) ----
+// ---- structured validation diagnostics ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub severity: IssueSeverity,
+    pub path: String,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ValidationReport {
+    pub issues: Vec<ValidationIssue>,
+}
+
+impl ValidationReport {
+    pub fn error(
+        &mut self,
+        path: impl Into<String>,
+        message: impl Into<String>,
+        hint: Option<&str>,
+    ) {
+        self.issues.push(ValidationIssue {
+            severity: IssueSeverity::Error,
+            path: path.into(),
+            message: message.into(),
+            hint: hint.map(ToOwned::to_owned),
+        });
+    }
+
+    pub fn warn(
+        &mut self,
+        path: impl Into<String>,
+        message: impl Into<String>,
+        hint: Option<&str>,
+    ) {
+        self.issues.push(ValidationIssue {
+            severity: IssueSeverity::Warning,
+            path: path.into(),
+            message: message.into(),
+            hint: hint.map(ToOwned::to_owned),
+        });
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Error)
+            .count()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Warning)
+            .count()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.error_count() > 0
+    }
+
+    pub fn errors(&self) -> impl Iterator<Item = &ValidationIssue> {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Error)
+    }
+
+    pub fn warnings(&self) -> impl Iterator<Item = &ValidationIssue> {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Warning)
+    }
+
+    /// Multi-line human-readable report suitable for CLI output (`check-config`).
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        for issue in &self.issues {
+            let tag = match issue.severity {
+                IssueSeverity::Error => "ERROR",
+                IssueSeverity::Warning => "WARN ",
+            };
+            if issue.path.is_empty() {
+                out.push_str(&format!("  [{}] {}\n", tag, issue.message));
+            } else {
+                out.push_str(&format!("  [{}] {}: {}\n", tag, issue.path, issue.message));
+            }
+            if let Some(ref hint) = issue.hint {
+                out.push_str(&format!("          hint: {}\n", hint));
+            }
+        }
+        out
+    }
+
+    /// Compact summary of errors for `Error::Config`.
+    pub fn format_errors_compact(&self) -> String {
+        let errs: Vec<String> = self
+            .errors()
+            .map(|e| {
+                let head = if e.path.is_empty() {
+                    e.message.clone()
+                } else {
+                    format!("{}: {}", e.path, e.message)
+                };
+                match &e.hint {
+                    Some(h) => format!("{} (hint: {})", head, h),
+                    None => head,
+                }
+            })
+            .collect();
+        if errs.len() == 1 {
+            errs.into_iter().next().unwrap_or_default()
+        } else {
+            format!(
+                "{} validation errors:\n  - {}",
+                errs.len(),
+                errs.join("\n  - ")
+            )
+        }
+    }
+}
+
+// ---- raw JSON shapes (serde, strict unknown-field rejection) ----
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JsonEndpoint {
     pub address: String,
     pub port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonProtocolOptions {
     // Common IPv4 & padding options
     pub ttl: Option<serde_json::Value>,
@@ -110,6 +235,7 @@ pub struct JsonProtocolOptions {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JsonProtocol {
     pub name: Option<String>,
     pub mode: Option<String>,
@@ -117,6 +243,7 @@ pub struct JsonProtocol {
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonEncryption {
     pub enabled: Option<bool>,
     pub cipher: Option<String>,
@@ -125,13 +252,28 @@ pub struct JsonEncryption {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum JsonProvider {
     Static { value: serde_json::Value },
     File { value: String },
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct JsonPortRange {
+    pub src: Option<Vec<u16>>,
+    pub dst: Option<Vec<u16>>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum JsonPortSpec {
+    List(Vec<u16>),
+    Range(JsonPortRange),
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonSourceConfig {
     pub providers: Option<Vec<JsonProvider>>,
     pub subnets: Option<Vec<String>>,
@@ -146,23 +288,17 @@ pub struct JsonSourceConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-#[serde(untagged)]
-pub enum JsonPortSpec {
-    List(Vec<u16>),
-    Range {
-        src: Option<Vec<u16>>,
-        dst: Option<Vec<u16>>,
-    },
-}
-
-#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JsonFirewallSide {
     pub source: Option<JsonSourceConfig>,
     pub protocol: Option<JsonProtocol>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JsonFirewallRule {
+    #[serde(default)]
+    pub _comment: Option<String>,
     pub tag: String,
     pub outgoing: Option<JsonFirewallSide>,
     pub incoming: Option<JsonFirewallSide>,
@@ -170,14 +306,20 @@ pub struct JsonFirewallRule {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JsonForwarder {
+    #[serde(default)]
+    pub _comment: Option<String>,
     pub bind: String,
     pub redirect: String,
     pub protocol: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JsonPeer {
+    #[serde(default)]
+    pub _comment: Option<String>,
     pub hid: String,
     pub address: String,
     #[serde(alias = "rule")]
@@ -187,7 +329,10 @@ pub struct JsonPeer {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct JsonInterface {
+    #[serde(default)]
+    pub _comment: Option<String>,
     pub tag: String,
     pub incoming: String,
     pub outgoing: String,
@@ -196,6 +341,7 @@ pub struct JsonInterface {
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonFastpath {
     pub mode: Option<String>,
     pub zero_copy: Option<bool>,
@@ -205,12 +351,14 @@ pub struct JsonFastpath {
 
 /// Rotation sub-object inside "logger"
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonLoggerRotate {
     pub max_size_mb: Option<u64>,
     pub keep: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonLogger {
     pub level: Option<String>,
     pub driver: Option<String>,
@@ -221,6 +369,7 @@ pub struct JsonLogger {
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonApi {
     pub address: Option<String>,
     pub port: Option<u16>,
@@ -228,8 +377,11 @@ pub struct JsonApi {
     pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JsonConfig {
+    #[serde(default)]
+    pub _comment: Option<String>,
     pub api: Option<JsonApi>,
     pub peers: Option<Vec<JsonPeer>>,
     pub policy: Option<Vec<JsonFirewallRule>>,
@@ -663,73 +815,300 @@ impl Config {
     }
 }
 
-// ---- loader ----
+// ---- loader & validator ----
 
 pub fn load(path: &Path, mode: Mode) -> Result<Config> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Error::Config(format!("cannot read '{}': {}", path.display(), e)))?;
-    let json: JsonConfig = serde_json::from_str(&text)
-        .map_err(|e| Error::Config(format!("JSON parse error: {}", e)))?;
-    build_config(json, mode, path)
+    let (cfg_opt, report) = validate_file(path, mode, true);
+    if report.has_errors() {
+        return Err(Error::Config(report.format_errors_compact()));
+    }
+    cfg_opt.ok_or_else(|| Error::Config("config validation failed".into()))
 }
 
+/// Read, parse, and thoroughly validate a JSON config file, returning ALL
+/// discovered errors and warnings in `ValidationReport`.
+///
+/// When `check_system_ifaces` is `false` (`--offline`), local NIC probing via
+/// `ioctl` is skipped so configs can be validated on a workstation or in CI.
+pub fn validate_file(
+    path: &Path,
+    mode: Mode,
+    check_system_ifaces: bool,
+) -> (Option<Config>, ValidationReport) {
+    let mut report = ValidationReport::default();
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            report.error(
+                "",
+                format!("cannot read '{}': {}", path.display(), e),
+                Some("check that the config file path exists and is readable"),
+            );
+            return (None, report);
+        }
+    };
+    validate_str_with_path(&text, mode, path, check_system_ifaces)
+}
+
+/// Parse and validate a JSON config string, collecting all errors and warnings.
+pub fn validate_str(
+    text: &str,
+    mode: Mode,
+    check_system_ifaces: bool,
+) -> (Option<Config>, ValidationReport) {
+    validate_str_with_path(text, mode, Path::new("<memory>"), check_system_ifaces)
+}
+
+fn validate_str_with_path(
+    text: &str,
+    mode: Mode,
+    path: &Path,
+    check_system_ifaces: bool,
+) -> (Option<Config>, ValidationReport) {
+    let mut report = ValidationReport::default();
+    let json: JsonConfig = match serde_json::from_str(text) {
+        Ok(j) => j,
+        Err(e) => {
+            let msg = e.to_string();
+            let hint = if msg.contains("unknown field") {
+                Some("check for typos or misplaced keys (e.g. put outer ports under source.ports, not protocol.options)")
+            } else {
+                Some("ensure the file is valid JSON matching the evasion config schema")
+            };
+            report.error("", format!("JSON parse error: {}", msg), hint);
+            return (None, report);
+        }
+    };
+    let cfg = build_config_with_report(json, mode, path, check_system_ifaces, &mut report);
+    if report.has_errors() {
+        (None, report)
+    } else {
+        (cfg, report)
+    }
+}
+
+#[cfg(test)]
 fn build_config(j: JsonConfig, mode: Mode, path: &Path) -> Result<Config> {
+    let mut report = ValidationReport::default();
+    let cfg = build_config_with_report(j, mode, path, true, &mut report);
+    if report.has_errors() {
+        return Err(Error::Config(report.format_errors_compact()));
+    }
+    cfg.ok_or_else(|| Error::Config("config validation failed".into()))
+}
+
+fn build_config_with_report(
+    j: JsonConfig,
+    mode: Mode,
+    path: &Path,
+    check_system_ifaces: bool,
+    report: &mut ValidationReport,
+) -> Option<Config> {
     // ---- api ----
-    let api = build_api(j.api.unwrap_or_default())?;
+    let api = validate_api(j.api.unwrap_or_default(), report);
+
+    // ---- logger ----
+    let logger = validate_logger(j.logger.unwrap_or_default(), report);
+
+    // ---- fastpath ----
+    let fastpath = validate_fastpath(j.fastpath.unwrap_or_default(), report);
 
     // ---- interfaces ----
-    let interfaces = j
-        .interfaces
-        .unwrap_or_default()
-        .into_iter()
-        .map(build_interface)
-        .collect::<Result<Vec<_>>>()?;
-    if interfaces.is_empty() {
-        return Err(Error::Config(
-            "at least one interface must be configured".into(),
-        ));
+    let raw_ifaces = j.interfaces.unwrap_or_default();
+    if raw_ifaces.is_empty() {
+        report.error(
+            "interfaces",
+            "at least one interface must be configured",
+            Some("add an entry under interfaces[] with tag, incoming, outgoing, and gateway_mac"),
+        );
+    } else if raw_ifaces.len() > MAX_INTERFACES {
+        report.error(
+            "interfaces",
+            format!(
+                "too many interfaces ({}, maximum is {})",
+                raw_ifaces.len(),
+                MAX_INTERFACES
+            ),
+            None,
+        );
+    }
+
+    let mut interfaces = Vec::with_capacity(raw_ifaces.len());
+    let mut seen_iface_tags: HashSet<String> = HashSet::new();
+    for (idx, ji) in raw_ifaces.into_iter().enumerate() {
+        let p = format!("interfaces[{}]", idx);
+        let iface = validate_interface(ji, &p, check_system_ifaces, report);
+        if !iface.tag.is_empty() && !seen_iface_tags.insert(iface.tag.clone()) {
+            report.error(
+                format!("{}.tag", p),
+                format!("duplicate interface tag '{}'", iface.tag),
+                Some("every interface tag must be unique"),
+            );
+        }
+        interfaces.push(iface);
     }
 
     // ---- policy ----
-    let policy = j
-        .policy
-        .unwrap_or_default()
-        .into_iter()
-        .map(build_policy_rule)
-        .collect::<Result<Vec<_>>>()?;
-
-    // ---- peers ----
-    let mut peers = Vec::new();
-    let mut hid_map: HashMap<[u8; HID_LEN], usize> = HashMap::new();
-    for jp in j.peers.unwrap_or_default() {
-        let idx = peers.len();
-        let peer = build_peer(jp, &policy, &interfaces)?;
-        if mode == Mode::Server && !peer.forwards.is_empty() {
-            log_warn!(
-                "config: server peer {}... defines {} forward(s); forwards belong in client config and are ignored on server",
-                &peer.hid[..peer.hid.len().min(4)],
-                peer.forwards.len()
-            );
-        }
-        let hid_key: [u8; HID_LEN] = peer
-            .hid
-            .as_bytes()
-            .try_into()
-            .expect("peer.hid validated to HID_LEN");
-        if hid_map.contains_key(&hid_key) {
-            return Err(Error::Config(format!("duplicate peer hid '{}'", peer.hid)));
-        }
-        hid_map.insert(hid_key, idx);
-        peers.push(peer);
+    let raw_policy = j.policy.unwrap_or_default();
+    if raw_policy.len() > MAX_FIREWALL_RULES {
+        report.error(
+            "policy",
+            format!(
+                "too many policy rules ({}, maximum is {})",
+                raw_policy.len(),
+                MAX_FIREWALL_RULES
+            ),
+            None,
+        );
     }
 
-    // ---- fastpath ----
-    let fastpath = build_fastpath(j.fastpath.unwrap_or_default());
+    let mut policy = Vec::with_capacity(raw_policy.len());
+    let mut seen_policy_tags: HashSet<String> = HashSet::new();
+    for (idx, jr) in raw_policy.into_iter().enumerate() {
+        let p = format!("policy[{}]", idx);
+        let rule = validate_policy_rule(jr, &p, mode, report);
+        if !rule.tag.is_empty() && !seen_policy_tags.insert(rule.tag.clone()) {
+            report.error(
+                format!("{}.tag", p),
+                format!("duplicate policy tag '{}'", rule.tag),
+                Some("every policy rule tag must be unique"),
+            );
+        }
+        policy.push(rule);
+    }
 
-    // ---- logger ----
-    let logger = build_logger(j.logger.unwrap_or_default());
+    // ---- peers ----
+    let raw_peers = j.peers.unwrap_or_default();
+    if raw_peers.is_empty() {
+        report.warn(
+            "peers",
+            "no peers configured; daemon will not forward any traffic",
+            Some("add at least one peer with a matching 10-char hid and remote IPv4 address"),
+        );
+    } else if raw_peers.len() > MAX_PEERS {
+        report.error(
+            "peers",
+            format!(
+                "too many peers ({}, maximum is {})",
+                raw_peers.len(),
+                MAX_PEERS
+            ),
+            None,
+        );
+    }
 
-    Ok(Config {
+    let mut peers = Vec::with_capacity(raw_peers.len());
+    let mut hid_map: HashMap<[u8; HID_LEN], usize> = HashMap::new();
+    let mut used_policies: HashSet<usize> = HashSet::new();
+    let mut used_ifaces: HashSet<usize> = HashSet::new();
+    let mut bound_forwards: Vec<(String, Ipv4Addr, u16, ForwardProtocol)> = Vec::new();
+    let mut total_forwards = 0usize;
+
+    for (idx, jp) in raw_peers.into_iter().enumerate() {
+        let p = format!("peers[{}]", idx);
+        if let Some(peer) = validate_peer(jp, &p, mode, &policy, &interfaces, report) {
+            if peer.policy_index >= 0 {
+                used_policies.insert(peer.policy_index as usize);
+            }
+            if peer.interface_index >= 0 {
+                used_ifaces.insert(peer.interface_index as usize);
+            } else if !interfaces.is_empty() {
+                used_ifaces.insert(0);
+            }
+            total_forwards += peer.forwards.len();
+
+            if mode == Mode::Client {
+                for (fidx, fwd) in peer.forwards.iter().enumerate() {
+                    let fpath = format!("{}.forwards[{}].bind", p, fidx);
+                    let bind_ip = Ipv4Addr::from(ipv4_be_to_host(fwd.bind.addr_be));
+                    if fwd.bind.port != 0 {
+                        for (prev_path, prev_ip, prev_port, prev_proto) in &bound_forwards {
+                            let ip_overlap = bind_ip == *prev_ip
+                                || bind_ip.is_unspecified()
+                                || prev_ip.is_unspecified();
+                            let proto_overlap = (fwd.protocol.allows_udp()
+                                && prev_proto.allows_udp())
+                                || (fwd.protocol.allows_tcp() && prev_proto.allows_tcp());
+                            if fwd.bind.port == *prev_port && ip_overlap && proto_overlap {
+                                report.error(
+                                    &fpath,
+                                    format!(
+                                        "bind address {}:{} ({}) conflicts with {} ({}:{}, {})",
+                                        bind_ip,
+                                        fwd.bind.port,
+                                        fwd.protocol.as_str(),
+                                        prev_path,
+                                        prev_ip,
+                                        prev_port,
+                                        prev_proto.as_str()
+                                    ),
+                                    Some("use a distinct local bind port or non-overlapping bind IP/protocol"),
+                                );
+                            }
+                        }
+                        bound_forwards.push((fpath, bind_ip, fwd.bind.port, fwd.protocol));
+                    }
+                }
+            }
+
+            if let Ok(hid_key) = <[u8; HID_LEN]>::try_from(peer.hid.as_bytes()) {
+                if let std::collections::hash_map::Entry::Vacant(e) = hid_map.entry(hid_key) {
+                    e.insert(peers.len());
+                } else {
+                    report.error(
+                        format!("{}.hid", p),
+                        format!("duplicate peer hid '{}'", peer.hid),
+                        Some("generate a unique 10-char HID per peer with 'evasion gen-hid'"),
+                    );
+                }
+            }
+            peers.push(peer);
+        }
+    }
+
+    if mode == Mode::Client && !peers.is_empty() && total_forwards == 0 {
+        report.warn(
+            "peers",
+            "client config has no forwards defined; no local UDP/TCP ports will be bound",
+            Some("add entries under peers[].forwards with bind, redirect, and protocol (udp|tcp|both)"),
+        );
+    }
+
+    // Warn on unused policy rules / interfaces (common typo or stale config indicator)
+    if !peers.is_empty() {
+        for (i, rule) in policy.iter().enumerate() {
+            if !rule.tag.is_empty() && !used_policies.contains(&i) {
+                report.warn(
+                    format!("policy[{}]", i),
+                    format!(
+                        "policy '{}' is defined but not referenced by any peer",
+                        rule.tag
+                    ),
+                    Some("reference it via peers[].policy or remove the unused rule"),
+                );
+            }
+        }
+        if interfaces.len() > 1 {
+            for (i, iface) in interfaces.iter().enumerate() {
+                if !used_ifaces.contains(&i) {
+                    report.warn(
+                        format!("interfaces[{}]", i),
+                        format!(
+                            "interface '{}' is defined but not referenced by any peer",
+                            iface.tag
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    if report.has_errors() {
+        return None;
+    }
+
+    Some(Config {
         mode,
         config_path: path.to_string_lossy().into_owned(),
         api,
@@ -742,71 +1121,379 @@ fn build_config(j: JsonConfig, mode: Mode, path: &Path) -> Result<Config> {
     })
 }
 
-fn build_api(j: JsonApi) -> Result<ApiEndpoint> {
+fn validate_api(j: JsonApi, report: &mut ValidationReport) -> ApiEndpoint {
     let enabled = j.enabled.unwrap_or(j.address.is_some());
     let address = j.address.unwrap_or_else(|| "127.0.0.1".into());
     let port = j.port.unwrap_or(9090);
-    let token = if enabled {
-        j.token
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| Error::Config("api.token must not be empty".into()))?
-    } else {
-        j.token.unwrap_or_default()
-    };
-    Ok(ApiEndpoint {
+    let token = j.token.unwrap_or_default();
+
+    if enabled {
+        match address.parse::<IpAddr>() {
+            Ok(ip) => {
+                if !ip.is_loopback() {
+                    report.warn(
+                        "api.address",
+                        format!("management API is bound to non-loopback address '{}'", address),
+                        Some("prefer '127.0.0.1' unless you intentionally firewall remote API access"),
+                    );
+                }
+            }
+            Err(_) => {
+                report.error(
+                    "api.address",
+                    format!("invalid IP address '{}'", address),
+                    Some("set api.address to an IP like '127.0.0.1' (without ':port')"),
+                );
+            }
+        }
+        if port == 0 {
+            report.warn(
+                "api.port",
+                "api.port is 0 (OS will pick an ephemeral port)",
+                Some("set an explicit port such as 8080 or 9090 for production use"),
+            );
+        }
+        if token.is_empty() {
+            report.error(
+                "api.token",
+                "api.token must not be empty when api.enabled is true",
+                Some("set a strong random Bearer token (>= 16 characters)"),
+            );
+        } else {
+            if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                report.error(
+                    "api.token",
+                    "api.token must not contain whitespace or control characters",
+                    Some("use URL-safe ASCII characters without spaces or newlines"),
+                );
+            }
+            if token == PLACEHOLDER_API_TOKEN {
+                report.warn(
+                    "api.token",
+                    "api.token is still set to the example placeholder value",
+                    Some("replace it with a unique random secret before deploying"),
+                );
+            } else if token.len() < 16 {
+                report.warn(
+                    "api.token",
+                    format!("api.token is short ({} chars)", token.len()),
+                    Some("use at least 16 random characters for Bearer authentication"),
+                );
+            }
+        }
+    }
+
+    ApiEndpoint {
         address,
         port,
         token,
         enabled,
-    })
+    }
 }
 
-fn build_interface(j: JsonInterface) -> Result<Interface> {
-    if j.incoming.is_empty() || j.incoming.len() >= libc::IFNAMSIZ {
-        return Err(Error::Config(format!(
-            "interface '{}' has invalid incoming name '{}'",
-            j.tag, j.incoming
-        )));
+fn validate_logger(j: JsonLogger, report: &mut ValidationReport) -> LoggerSettings {
+    let level = j.level.unwrap_or_else(|| "info".into());
+    if crate::logger::Level::parse_strict(&level).is_none() {
+        report.error(
+            "logger.level",
+            format!("invalid log level '{}'", level),
+            Some("use one of: trace, debug, info, warn, error, fatal"),
+        );
     }
-    if j.outgoing.is_empty() || j.outgoing.len() >= libc::IFNAMSIZ {
-        return Err(Error::Config(format!(
-            "interface '{}' has invalid outgoing name '{}'",
-            j.tag, j.outgoing
-        )));
+
+    let driver = j.driver.unwrap_or_else(|| "console".into());
+    let driver_lc = driver.trim().to_ascii_lowercase();
+    let uses_file = match driver_lc.as_str() {
+        "console" => false,
+        "file" | "console+file" | "file+console" => true,
+        _ => {
+            report.error(
+                "logger.driver",
+                format!("invalid log driver '{}'", driver),
+                Some("use one of: console, file, console+file"),
+            );
+            false
+        }
+    };
+
+    let file_path = j.file.unwrap_or_default();
+    if uses_file && file_path.trim().is_empty() {
+        report.error(
+            "logger.file",
+            format!("logger.file is required when logger.driver is '{}'", driver),
+            Some("set logger.file to a writable log file path (e.g. '/var/log/evasion.log')"),
+        );
+    }
+
+    let format = j.format.unwrap_or_else(|| "text".into());
+    if !matches!(format.trim().to_ascii_lowercase().as_str(), "text" | "json") {
+        report.error(
+            "logger.format",
+            format!("invalid log format '{}'", format),
+            Some("use 'text' or 'json'"),
+        );
+    }
+
+    let (rotate_size_mb, rotate_keep) = if let Some(rot) = j.rotate {
+        let size = rot.max_size_mb.unwrap_or(0);
+        let keep = rot.keep.unwrap_or(5);
+        if size > 0 && keep == 0 {
+            report.warn(
+                "logger.rotate.keep",
+                "rotate.keep is 0 while rotate.max_size_mb > 0",
+                Some("set rotate.keep >= 1 to retain rotated log files"),
+            );
+        }
+        (size, keep)
+    } else {
+        (0, 5)
+    };
+
+    LoggerSettings {
+        level,
+        driver,
+        file_path,
+        format,
+        rotate_size_mb,
+        rotate_keep,
+        r#async: j.r#async.unwrap_or(true),
+    }
+}
+
+fn validate_fastpath(j: JsonFastpath, report: &mut ValidationReport) -> FastpathSettings {
+    let mode = j.mode.unwrap_or_else(|| "disabled".into());
+    let mode_lc = mode.trim().to_ascii_lowercase();
+    if !matches!(mode_lc.as_str(), "disabled" | "auto" | "xdp") {
+        report.error(
+            "fastpath.mode",
+            format!("invalid fastpath mode '{}'", mode),
+            Some("use one of: disabled, auto, xdp"),
+        );
+    } else if mode_lc == "xdp" && !crate::fastpath::available() {
+        report.warn(
+            "fastpath.mode",
+            "fastpath.mode is 'xdp' but AF_XDP fastpath is not active in this build; will use AF_PACKET",
+            None,
+        );
+    }
+
+    let queues = j.queues.unwrap_or(1);
+    if queues == 0 || queues > 256 {
+        report.error(
+            "fastpath.queues",
+            format!("fastpath.queues {} must be between 1 and 256", queues),
+            None,
+        );
+    }
+
+    FastpathSettings {
+        mode,
+        zero_copy: j.zero_copy.unwrap_or(false),
+        busy_poll: j.busy_poll.unwrap_or(false),
+        queues,
+    }
+}
+
+fn validate_interface(
+    j: JsonInterface,
+    prefix: &str,
+    check_system_ifaces: bool,
+    report: &mut ValidationReport,
+) -> Interface {
+    let mut ok = true;
+
+    if j.tag.trim().is_empty() || j.tag.chars().any(char::is_whitespace) {
+        report.error(
+            format!("{}.tag", prefix),
+            format!("invalid interface tag '{}'", j.tag),
+            Some("use a non-empty identifier without spaces (e.g. 'wan')"),
+        );
+        ok = false;
+    }
+
+    if j.incoming.is_empty()
+        || j.incoming.len() >= libc::IFNAMSIZ
+        || j.incoming
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        report.error(
+            format!("{}.incoming", prefix),
+            format!(
+                "interface '{}' has invalid incoming name '{}'",
+                j.tag, j.incoming
+            ),
+            Some("Linux interface names must be 1..15 non-whitespace characters"),
+        );
+        ok = false;
+    }
+
+    if j.outgoing.is_empty()
+        || j.outgoing.len() >= libc::IFNAMSIZ
+        || j.outgoing
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        report.error(
+            format!("{}.outgoing", prefix),
+            format!(
+                "interface '{}' has invalid outgoing name '{}'",
+                j.tag, j.outgoing
+            ),
+            Some("Linux interface names must be 1..15 non-whitespace characters"),
+        );
+        ok = false;
     }
 
     let fragment_size = j.fragment_size.unwrap_or(DEFAULT_FRAGMENT_SIZE);
     let min_frag = (crate::packet::ETH_HLEN + crate::packet::IP_HLEN + 8) as u16;
     if fragment_size < min_frag {
-        return Err(Error::Config(format!(
-            "interface '{}' fragment_size {} must be at least {}",
-            j.tag, fragment_size, min_frag
-        )));
+        report.error(
+            format!("{}.fragment_size", prefix),
+            format!(
+                "interface '{}' fragment_size {} must be at least {}",
+                j.tag, fragment_size, min_frag
+            ),
+            Some("recommended value for Internet paths is 1400"),
+        );
+        ok = false;
+    } else if fragment_size < 576 {
+        report.warn(
+            format!("{}.fragment_size", prefix),
+            format!(
+                "fragment_size {} is below IPv4 minimum MTU (576); excessive fragmentation may hurt performance",
+                fragment_size
+            ),
+            Some("recommended value is 1280..1460 (default 1400)"),
+        );
+    } else if fragment_size > 1500 {
+        report.warn(
+            format!("{}.fragment_size", prefix),
+            format!(
+                "fragment_size {} exceeds standard 1500-byte Ethernet MTU",
+                fragment_size
+            ),
+            Some("set fragment_size <= 1460 unless using jumbo frames end-to-end"),
+        );
     }
 
+    let is_loopback_iface = j.outgoing == "lo";
     let gw_mac = if let Some(ref s) = j.gateway_mac {
-        parse_mac(s)?
+        match parse_mac(s) {
+            Ok(mac) => {
+                if mac == [0xff; 6] {
+                    report.error(
+                        format!("{}.gateway_mac", prefix),
+                        "gateway_mac must not be the broadcast MAC ff:ff:ff:ff:ff:ff",
+                        Some("find your gateway MAC with: ip neigh show"),
+                    );
+                    ok = false;
+                } else if (mac[0] & 0x01) != 0 {
+                    report.error(
+                        format!("{}.gateway_mac", prefix),
+                        format!(
+                            "gateway_mac '{}' is a multicast MAC (LSB of first octet is 1)",
+                            s
+                        ),
+                        Some("gateway_mac must be a unicast L2 MAC address"),
+                    );
+                    ok = false;
+                } else if mac == [0u8; 6] && !is_loopback_iface {
+                    report.warn(
+                        format!("{}.gateway_mac", prefix),
+                        "gateway_mac is 00:00:00:00:00:00 on a non-loopback interface",
+                        Some("set gateway_mac to your next-hop router MAC (`ip neigh show`) so L2 switches/routers accept frames"),
+                    );
+                }
+                mac
+            }
+            Err(e) => {
+                report.error(
+                    format!("{}.gateway_mac", prefix),
+                    e.to_string(),
+                    Some("format must be 6 hex octets separated by ':', e.g. 'aa:bb:cc:dd:ee:ff'"),
+                );
+                ok = false;
+                [0u8; 6]
+            }
+        }
     } else {
+        if !is_loopback_iface {
+            report.warn(
+                format!("{}.gateway_mac", prefix),
+                "gateway_mac is omitted on a non-loopback interface (defaults to 00:00:00:00:00:00)",
+                Some("set gateway_mac to your next-hop router MAC (`ip neigh show`)"),
+            );
+        }
         [0u8; 6]
     };
 
-    let incoming_index = detect_iface_index(&j.incoming).ok_or_else(|| {
-        Error::Config(format!(
-            "interface '{}' incoming NIC '{}' not found",
-            j.tag, j.incoming
-        ))
-    })?;
-    let outgoing_index = detect_iface_index(&j.outgoing).ok_or_else(|| {
-        Error::Config(format!(
-            "interface '{}' outgoing NIC '{}' not found",
-            j.tag, j.outgoing
-        ))
-    })?;
-    let incoming_mac = detect_iface_mac(&j.incoming).unwrap_or([0u8; 6]);
-    let outgoing_mac = detect_iface_mac(&j.outgoing).unwrap_or([0u8; 6]);
-    let outgoing_ip = detect_iface_ipv4(&j.outgoing).unwrap_or(0);
+    let (incoming_index, outgoing_index, incoming_mac, outgoing_mac, outgoing_ip) =
+        if check_system_ifaces && ok {
+            let in_idx = match detect_iface_index(&j.incoming) {
+                Some(i) => i,
+                None => {
+                    report.error(
+                        format!("{}.incoming", prefix),
+                        format!("interface '{}' incoming NIC '{}' not found on this host", j.tag, j.incoming),
+                        Some("run 'evasion list-ifaces' to see available NICs, or use 'check-config --offline'"),
+                    );
+                    ok = false;
+                    0
+                }
+            };
+            let out_idx = match detect_iface_index(&j.outgoing) {
+                Some(i) => i,
+                None => {
+                    report.error(
+                        format!("{}.outgoing", prefix),
+                        format!("interface '{}' outgoing NIC '{}' not found on this host", j.tag, j.outgoing),
+                        Some("run 'evasion list-ifaces' to see available NICs, or use 'check-config --offline'"),
+                    );
+                    ok = false;
+                    0
+                }
+            };
+            if ok {
+                if detect_iface_is_up(&j.incoming) == Some(false) {
+                    report.warn(
+                        format!("{}.incoming", prefix),
+                        format!("incoming NIC '{}' is currently DOWN", j.incoming),
+                        Some("bring it up with: ip link set <iface> up"),
+                    );
+                }
+                if j.outgoing != j.incoming && detect_iface_is_up(&j.outgoing) == Some(false) {
+                    report.warn(
+                        format!("{}.outgoing", prefix),
+                        format!("outgoing NIC '{}' is currently DOWN", j.outgoing),
+                        Some("bring it up with: ip link set <iface> up"),
+                    );
+                }
+                if let Some(mtu) = detect_iface_mtu(&j.outgoing) {
+                    let max_frame = mtu.saturating_add(crate::packet::ETH_HLEN as u32);
+                    if (fragment_size as u32) > max_frame {
+                        report.warn(
+                            format!("{}.fragment_size", prefix),
+                            format!(
+                                "fragment_size {} exceeds NIC '{}' max L2 frame {} (MTU {} + 14)",
+                                fragment_size, j.outgoing, max_frame, mtu
+                            ),
+                            Some(
+                                "reduce fragment_size to <= NIC MTU to avoid EMSGSIZE send errors",
+                            ),
+                        );
+                    }
+                }
+            }
+            let in_mac = detect_iface_mac(&j.incoming).unwrap_or([0u8; 6]);
+            let out_mac = detect_iface_mac(&j.outgoing).unwrap_or([0u8; 6]);
+            let out_ip = detect_iface_ipv4(&j.outgoing).unwrap_or(0);
+            (in_idx, out_idx, in_mac, out_mac, out_ip)
+        } else {
+            (0, 0, [0u8; 6], [0u8; 6], 0)
+        };
 
-    Ok(Interface {
+    Interface {
         tag: j.tag,
         incoming_name: j.incoming,
         outgoing_name: j.outgoing,
@@ -817,38 +1504,98 @@ fn build_interface(j: JsonInterface) -> Result<Interface> {
         incoming_mac,
         outgoing_mac,
         outgoing_ip,
-    })
+    }
 }
 
-fn build_policy_rule(j: JsonFirewallRule) -> Result<FirewallRule> {
+fn validate_policy_rule(
+    j: JsonFirewallRule,
+    prefix: &str,
+    mode: Mode,
+    report: &mut ValidationReport,
+) -> FirewallRule {
+    if j.tag.trim().is_empty() || j.tag.chars().any(char::is_whitespace) {
+        report.error(
+            format!("{}.tag", prefix),
+            format!("invalid policy tag '{}'", j.tag),
+            Some("use a non-empty identifier without spaces (e.g. 'default')"),
+        );
+    }
+
     let (out_pool, out_proto) = if let Some(out) = j.outgoing {
-        (
-            build_source_pool(out.source.unwrap_or_default())?,
-            build_protocol(out.protocol, false)?,
-        )
+        let out_prefix = format!("{}.outgoing", prefix);
+        let pool = if let Some(src) = out.source {
+            let p = validate_source_pool(src, &format!("{}.source", out_prefix), false, report);
+            if p.subnets.is_empty() {
+                report.warn(
+                    format!("{}.source.subnets", out_prefix),
+                    "outgoing source pool is empty; will fall back to outgoing interface IPv4 address",
+                    None,
+                );
+            }
+            p
+        } else {
+            SourcePool::default()
+        };
+        let proto = validate_protocol(
+            out.protocol,
+            false,
+            &format!("{}.protocol", out_prefix),
+            report,
+        );
+        (pool, proto)
     } else {
         (SourcePool::default(), Protocol::default())
     };
 
     let (in_pool, in_proto) = if let Some(inc) = j.incoming {
-        (
-            build_source_pool(inc.source.unwrap_or_default())?,
-            build_protocol(inc.protocol, true)?,
-        )
+        let in_prefix = format!("{}.incoming", prefix);
+        let pool = if let Some(src) = inc.source {
+            validate_source_pool(src, &format!("{}.source", in_prefix), true, report)
+        } else {
+            SourcePool::default()
+        };
+        let proto = validate_protocol(
+            inc.protocol,
+            true,
+            &format!("{}.protocol", in_prefix),
+            report,
+        );
+        (pool, proto)
     } else {
-        (SourcePool::default(), Protocol::default())
+        let p = Protocol {
+            mode: "any".into(),
+            ..Default::default()
+        };
+        (SourcePool::default(), p)
     };
 
-    let encryption = build_encryption(j.encryption)?;
+    let encryption = validate_encryption(j.encryption, &format!("{}.encryption", prefix), report);
 
-    Ok(FirewallRule {
+    // Helpful DNS direction check
+    if out_proto.mode == "dns" {
+        if mode == Mode::Server && !out_proto.dns_is_response {
+            report.warn(
+                format!("{}.outgoing.protocol.options.dns_mode", prefix),
+                "server DNS outgoing uses dns_mode='query'",
+                Some("set dns_mode to 'response' on the server so server->client packets look like DNS replies"),
+            );
+        } else if mode == Mode::Client && out_proto.dns_is_response {
+            report.warn(
+                format!("{}.outgoing.protocol.options.dns_mode", prefix),
+                "client DNS outgoing uses dns_mode='response'",
+                Some("set dns_mode to 'query' on the client so client->server packets look like DNS queries"),
+            );
+        }
+    }
+
+    FirewallRule {
         tag: j.tag,
         outgoing_pool: out_pool,
         outgoing_proto: out_proto,
         incoming_pool: in_pool,
         incoming_proto: in_proto,
         encryption,
-    })
+    }
 }
 
 const PRIVATE_RANGES: &[(u32, u32)] = &[
@@ -876,52 +1623,141 @@ fn cidr_overlaps_any(c: &Cidr, ranges: &[(u32, u32)]) -> bool {
         .any(|&(start, end)| c.first_ip <= end && c.last_ip >= start)
 }
 
-#[allow(clippy::field_reassign_with_default)]
+#[cfg(test)]
 fn build_source_pool(j: JsonSourceConfig) -> Result<SourcePool> {
+    let mut report = ValidationReport::default();
+    let pool = validate_source_pool(j, "source", false, &mut report);
+    if report.has_errors() {
+        return Err(Error::Config(report.format_errors_compact()));
+    }
+    Ok(pool)
+}
+
+#[allow(clippy::field_reassign_with_default)]
+fn validate_source_pool(
+    j: JsonSourceConfig,
+    prefix: &str,
+    _is_incoming: bool,
+    report: &mut ValidationReport,
+) -> SourcePool {
     let mut pool = SourcePool::default();
 
-    // Specific `ip_strategy` takes precedence over generic `strategy`.
-    pool.ip_strategy = parse_strategy(j.ip_strategy.as_deref().or(j.strategy.as_deref()));
-    pool.port_strategy = parse_strategy(j.port_strategy.as_deref());
-
-    pool.subnets = match j.subnets {
-        Some(ref v) => {
-            let mut cidrs = Vec::with_capacity(v.len());
-            for s in v {
-                let c =
-                    parse_cidr(s).ok_or_else(|| Error::Config(format!("invalid CIDR '{}'", s)))?;
-                cidrs.push(c);
-            }
-            cidrs
+    // Validate strategies strictly (no silent fallback on typos).
+    if let Some(ref s) = j.strategy {
+        if parse_strategy_strict(s).is_none() {
+            report.error(
+                format!("{}.strategy", prefix),
+                format!("invalid selection strategy '{}'", s),
+                Some("use 'round_robin' or 'random'"),
+            );
         }
-        None => Vec::new(),
-    };
+    }
+    if let Some(ref s) = j.ip_strategy {
+        if parse_strategy_strict(s).is_none() {
+            report.error(
+                format!("{}.ip_strategy", prefix),
+                format!("invalid IP selection strategy '{}'", s),
+                Some("use 'round_robin' or 'random'"),
+            );
+        }
+    }
+    if let Some(ref s) = j.port_strategy {
+        if parse_strategy_strict(s).is_none() {
+            report.error(
+                format!("{}.port_strategy", prefix),
+                format!("invalid port selection strategy '{}'", s),
+                Some("use 'round_robin' or 'random'"),
+            );
+        }
+    }
+
+    // Specific `ip_strategy` takes precedence over generic `strategy`.
+    pool.ip_strategy = j
+        .ip_strategy
+        .as_deref()
+        .or(j.strategy.as_deref())
+        .and_then(parse_strategy_strict)
+        .unwrap_or(SelectStrategy::RoundRobin);
+    pool.port_strategy = j
+        .port_strategy
+        .as_deref()
+        .and_then(parse_strategy_strict)
+        .unwrap_or(SelectStrategy::RoundRobin);
+
+    if let Some(ref v) = j.subnets {
+        for (idx, s) in v.iter().enumerate() {
+            match parse_cidr(s) {
+                Some(c) => pool.subnets.push(c),
+                None => report.error(
+                    format!("{}.subnets[{}]", prefix, idx),
+                    format!("invalid CIDR '{}'", s),
+                    Some("use IPv4 or IPv4/prefix notation, e.g. '198.51.100.0/24' or '0.0.0.0/0'"),
+                ),
+            }
+        }
+    }
 
     if let Some(providers) = j.providers {
-        for prov in providers {
+        if providers.len() > MAX_PROVIDERS {
+            report.error(
+                format!("{}.providers", prefix),
+                format!(
+                    "too many providers ({}, maximum is {})",
+                    providers.len(),
+                    MAX_PROVIDERS
+                ),
+                None,
+            );
+        }
+        for (idx, prov) in providers.into_iter().enumerate() {
+            let ppath = format!("{}.providers[{}]", prefix, idx);
             match prov {
                 JsonProvider::Static { value } => {
                     if let Some(arr) = value.as_array() {
-                        for v in arr {
-                            let s = v.as_str().ok_or_else(|| {
-                                Error::Config("static provider entries must be strings".into())
-                            })?;
-                            let c = parse_cidr(s)
-                                .ok_or_else(|| Error::Config(format!("invalid CIDR '{}'", s)))?;
-                            pool.subnets.push(c);
+                        for (ei, v) in arr.iter().enumerate() {
+                            match v.as_str() {
+                                Some(s) => match parse_cidr(s) {
+                                    Some(c) => pool.subnets.push(c),
+                                    None => report.error(
+                                        format!("{}.value[{}]", ppath, ei),
+                                        format!("invalid CIDR '{}'", s),
+                                        None,
+                                    ),
+                                },
+                                None => report.error(
+                                    format!("{}.value[{}]", ppath, ei),
+                                    "static provider entries must be strings",
+                                    None,
+                                ),
+                            }
                         }
                     } else if let Some(s) = value.as_str() {
-                        let c = parse_cidr(s)
-                            .ok_or_else(|| Error::Config(format!("invalid CIDR '{}'", s)))?;
-                        pool.subnets.push(c);
+                        match parse_cidr(s) {
+                            Some(c) => pool.subnets.push(c),
+                            None => report.error(
+                                format!("{}.value", ppath),
+                                format!("invalid CIDR '{}'", s),
+                                None,
+                            ),
+                        }
+                    } else {
+                        report.error(
+                            format!("{}.value", ppath),
+                            "static provider value must be a CIDR string or array of CIDR strings",
+                            None,
+                        );
                     }
                 }
                 JsonProvider::File { value } => {
-                    load_provider_file(&mut pool.subnets, &value)?;
+                    if let Err(e) = load_provider_file(&mut pool.subnets, &value) {
+                        report.error(format!("{}.value", ppath), e.to_string(), None);
+                    }
                 }
             }
         }
     }
+
+    let had_input_subnets = !pool.subnets.is_empty();
 
     // Apply interval-overlap exclusion filters
     let exclude_private = j.exclude_private.unwrap_or(false);
@@ -941,6 +1777,13 @@ fn build_source_pool(j: JsonSourceConfig) -> Result<SourcePool> {
             }
             true
         });
+        if had_input_subnets && pool.subnets.is_empty() {
+            report.error(
+                format!("{}.subnets", prefix),
+                "all configured subnets were eliminated by exclude_private/exclude_reserved/exclude_multicast",
+                Some("adjust subnets or relax the exclude_* flags"),
+            );
+        }
     }
 
     // Sort subnets by first_ip for binary search / BPF ordering
@@ -964,6 +1807,18 @@ fn build_source_pool(j: JsonSourceConfig) -> Result<SourcePool> {
         pool.subnets = merged;
     }
 
+    if pool.subnets.len() > MAX_SOURCE_BLOCKS {
+        report.error(
+            format!("{}.subnets", prefix),
+            format!(
+                "source pool has {} CIDR blocks (maximum is {})",
+                pool.subnets.len(),
+                MAX_SOURCE_BLOCKS
+            ),
+            Some("enable deduplicate: true or consolidate subnets"),
+        );
+    }
+
     // Build prefix sum
     let mut sum = 0u64;
     pool.prefix_sum = pool
@@ -979,49 +1834,119 @@ fn build_source_pool(j: JsonSourceConfig) -> Result<SourcePool> {
     // Ports
     if let Some(ref ps) = j.ports {
         match ps {
-            JsonPortSpec::List(v) => pool.src_ports = v.clone(),
-            JsonPortSpec::Range { src, dst } => {
-                if let Some(s) = src {
+            JsonPortSpec::List(v) => {
+                validate_port_list(v, &format!("{}.ports", prefix), report);
+                pool.src_ports = v.clone();
+            }
+            JsonPortSpec::Range(r) => {
+                if let Some(ref s) = r.src {
+                    validate_port_list(s, &format!("{}.ports.src", prefix), report);
                     pool.src_ports = s.clone();
                 }
-                if let Some(d) = dst {
+                if let Some(ref d) = r.dst {
+                    validate_port_list(d, &format!("{}.ports.dst", prefix), report);
                     pool.dst_ports = d.clone();
                 }
             }
         }
     }
 
-    Ok(pool)
+    pool
 }
 
+fn validate_port_list(ports: &[u16], path: &str, report: &mut ValidationReport) {
+    if ports.len() > MAX_SOURCE_PORTS {
+        report.error(
+            path,
+            format!(
+                "too many ports ({}, maximum is {})",
+                ports.len(),
+                MAX_SOURCE_PORTS
+            ),
+            None,
+        );
+    }
+    for (i, &p) in ports.iter().enumerate() {
+        if p == 0 {
+            report.error(
+                format!("{}[{}]", path, i),
+                "port 0 is invalid (must be between 1 and 65535)",
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 fn build_encryption(j: Option<JsonEncryption>) -> Result<EncryptionConfig> {
+    let mut report = ValidationReport::default();
+    let cfg = validate_encryption(j, "encryption", &mut report);
+    if report.has_errors() {
+        return Err(Error::Config(report.format_errors_compact()));
+    }
+    Ok(cfg)
+}
+
+fn validate_encryption(
+    j: Option<JsonEncryption>,
+    prefix: &str,
+    report: &mut ValidationReport,
+) -> EncryptionConfig {
     let Some(j) = j else {
-        return Ok(EncryptionConfig::default());
+        return EncryptionConfig::default();
     };
 
     let mut parsed_ciphers: Vec<CipherSuite> = Vec::new();
+    let mut explicit_empty_list = false;
+
     if let Some(ref list) = j.ciphers {
-        for name in list {
-            let suite = CipherSuite::parse(name).ok_or_else(|| {
-                Error::Config(format!(
-                    "encryption: unknown cipher '{}' (supported: none, chacha20-poly1305, aes-128-gcm, ascon-128a, chacha20)",
-                    name
-                ))
-            })?;
-            if suite != CipherSuite::None && !parsed_ciphers.contains(&suite) {
-                parsed_ciphers.push(suite);
+        if list.is_empty() {
+            explicit_empty_list = true;
+        }
+        for (idx, name) in list.iter().enumerate() {
+            match CipherSuite::parse(name) {
+                Some(suite) => {
+                    if suite == CipherSuite::None {
+                        report.warn(
+                            format!("{}.ciphers[{}]", prefix, idx),
+                            "'none' inside ciphers[] is ignored; set enabled: false to disable encryption",
+                            None,
+                        );
+                    } else if parsed_ciphers.contains(&suite) {
+                        report.warn(
+                            format!("{}.ciphers[{}]", prefix, idx),
+                            format!("duplicate cipher '{}' in preference list", name),
+                            None,
+                        );
+                    } else {
+                        parsed_ciphers.push(suite);
+                    }
+                }
+                None => {
+                    report.error(
+                        format!("{}.ciphers[{}]", prefix, idx),
+                        format!("unknown cipher '{}'", name),
+                        Some("supported ciphers: none, chacha20-poly1305, aes-128-gcm, ascon-128a, chacha20"),
+                    );
+                }
             }
         }
     }
+
     if let Some(ref single) = j.cipher {
-        let suite = CipherSuite::parse(single).ok_or_else(|| {
-            Error::Config(format!(
-                "encryption: unknown cipher '{}' (supported: none, chacha20-poly1305, aes-128-gcm, ascon-128a, chacha20)",
-                single
-            ))
-        })?;
-        if suite != CipherSuite::None && !parsed_ciphers.contains(&suite) {
-            parsed_ciphers.insert(0, suite);
+        match CipherSuite::parse(single) {
+            Some(suite) => {
+                if suite != CipherSuite::None && !parsed_ciphers.contains(&suite) {
+                    parsed_ciphers.insert(0, suite);
+                }
+            }
+            None => {
+                report.error(
+                    format!("{}.cipher", prefix),
+                    format!("unknown cipher '{}'", single),
+                    Some("supported ciphers: none, chacha20-poly1305, aes-128-gcm, ascon-128a, chacha20"),
+                );
+            }
         }
     }
 
@@ -1036,9 +1961,17 @@ fn build_encryption(j: Option<JsonEncryption>) -> Result<EncryptionConfig> {
         Some(false) => false,
         Some(true) => {
             if explicit_none {
-                return Err(Error::Config(
-                    "encryption.enabled is true but cipher is 'none'".into(),
-                ));
+                report.error(
+                    prefix,
+                    "encryption.enabled is true but cipher is 'none'",
+                    Some("set enabled: false or select a cipher such as 'chacha20-poly1305', 'aes-128-gcm', 'ascon-128a', or 'chacha20'"),
+                );
+            } else if explicit_empty_list && j.cipher.is_none() {
+                report.error(
+                    format!("{}.ciphers", prefix),
+                    "encryption.enabled is true but ciphers list is empty",
+                    Some("omit ciphers to use the default list or specify at least one cipher"),
+                );
             }
             true
         }
@@ -1056,17 +1989,22 @@ fn build_encryption(j: Option<JsonEncryption>) -> Result<EncryptionConfig> {
     };
 
     let rekey_interval_secs = j.rekey_interval_secs.unwrap_or(3600);
-    if enabled && rekey_interval_secs < 10 {
-        return Err(Error::Config(
-            "encryption.rekey_interval_secs must be at least 10".into(),
-        ));
+    if j.rekey_interval_secs.is_some() && rekey_interval_secs < 10 {
+        report.error(
+            format!("{}.rekey_interval_secs", prefix),
+            format!(
+                "rekey_interval_secs {} must be at least 10",
+                rekey_interval_secs
+            ),
+            Some("recommended value is 300..3600 seconds"),
+        );
     }
 
-    Ok(EncryptionConfig {
+    EncryptionConfig {
         enabled,
         ciphers,
         rekey_interval_secs,
-    })
+    }
 }
 
 fn parse_range_u8(v: &serde_json::Value, default_rand: (u8, u8)) -> Result<(u8, u8)> {
@@ -1173,23 +2111,175 @@ fn parse_tls_version(v: &serde_json::Value) -> Result<u16> {
     let val = parse_u32_value(v)
         .and_then(|x| u16::try_from(x).ok())
         .ok_or_else(|| Error::Config(format!("invalid tls_version '{}'", v)))?;
-    if (val >> 8) != 0x03 {
+    if !(0x0301..=0x0304).contains(&val) {
         return Err(Error::Config(format!(
-            "tls_version 0x{:04x} must have major byte 0x03",
+            "tls_version 0x{:04x} must be between 0x0301 and 0x0304 (or '1.0'..'1.3')",
             val
         )));
     }
     Ok(val)
 }
 
+fn validate_tcp_flags_strict(s: &str) -> std::result::Result<(), String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut any = false;
+    for raw in trimmed.split(['+', ',', '|', ' ']) {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "fin" | "syn" | "rst" | "psh" | "ack" | "urg" => any = true,
+            other => {
+                return Err(format!(
+                    "unknown TCP flag '{}' (supported: fin, syn, rst, psh, ack, urg)",
+                    other
+                ));
+            }
+        }
+    }
+    if !any {
+        return Err("flags contains no valid TCP flag tokens".into());
+    }
+    Ok(())
+}
+
+fn validate_dns_domain(dom: &str) -> std::result::Result<String, String> {
+    let trimmed = dom.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(format!("dns_domain '{}' must be 1..=253 characters", dom));
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!(
+                "dns_domain '{}' contains an empty or >63-char label",
+                dom
+            ));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "dns_domain '{}' label '{}' contains invalid DNS characters",
+                dom, label
+            ));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn check_protocol_option_compatibility(
+    mode: &str,
+    opts: &JsonProtocolOptions,
+    opt_prefix: &str,
+    report: &mut ValidationReport,
+) {
+    if mode.is_empty() || mode == "any" {
+        return;
+    }
+
+    let mut disallow = |present: bool, opt_name: &str, allowed: &str| {
+        if present {
+            report.error(
+                format!("{}.{}", opt_prefix, opt_name),
+                format!(
+                    "option '{}' is not applicable to protocol '{}'",
+                    opt_name, mode
+                ),
+                Some(&format!(
+                    "'{}' is only used with protocol {}",
+                    opt_name, allowed
+                )),
+            );
+        }
+    };
+
+    if !matches!(mode, "udp" | "quic" | "dns") {
+        disallow(opts.udp_checksum.is_some(), "udp_checksum", "udp/quic/dns");
+    }
+    if !matches!(mode, "tcp" | "tls") {
+        disallow(opts.flags.is_some(), "flags", "tcp/tls");
+        disallow(opts.seq.is_some(), "seq", "tcp/tls");
+        disallow(opts.tcp_seq.is_some(), "tcp_seq", "tcp/tls");
+        disallow(opts.tcp_seq_base.is_some(), "tcp_seq_base", "tcp/tls");
+        disallow(opts.tcp_ack_base.is_some(), "tcp_ack_base", "tcp/tls");
+        disallow(opts.window.is_some(), "window", "tcp/tls");
+        disallow(opts.tcp_mss.is_some(), "tcp_mss", "tcp/tls");
+        disallow(opts.tcp_wscale.is_some(), "tcp_wscale", "tcp/tls");
+        disallow(opts.tcp_sack.is_some(), "tcp_sack", "tcp/tls");
+        disallow(opts.tcp_timestamps.is_some(), "tcp_timestamps", "tcp/tls");
+    }
+    if mode != "icmp" {
+        disallow(opts.icmp_type.is_some(), "icmp_type", "icmp");
+        disallow(opts.icmp_code.is_some(), "icmp_code", "icmp");
+        disallow(opts.icmp_id.is_some(), "icmp_id", "icmp");
+        disallow(opts.icmp_seq.is_some(), "icmp_seq", "icmp");
+    }
+    if mode != "gre" {
+        disallow(opts.gre_proto.is_some(), "gre_proto", "gre");
+        disallow(opts.gre_key.is_some(), "gre_key", "gre");
+        disallow(opts.gre_seq.is_some(), "gre_seq", "gre");
+    }
+    if mode != "ipip" {
+        disallow(opts.inner_src.is_some(), "inner_src", "ipip");
+        disallow(opts.inner_dst.is_some(), "inner_dst", "ipip");
+        disallow(opts.inner_ttl.is_some(), "inner_ttl", "ipip");
+    }
+    if mode != "esp" {
+        disallow(opts.esp_spi.is_some(), "esp_spi", "esp");
+        disallow(opts.esp_seq.is_some(), "esp_seq", "esp");
+    }
+    if mode != "tls" {
+        disallow(opts.tls_record_type.is_some(), "tls_record_type", "tls");
+        disallow(opts.tls_version.is_some(), "tls_version", "tls");
+    }
+    if mode != "quic" {
+        disallow(opts.quic_dcid.is_some(), "quic_dcid", "quic");
+        disallow(opts.quic_dcid_len.is_some(), "quic_dcid_len", "quic");
+        disallow(opts.quic_spin.is_some(), "quic_spin", "quic");
+    }
+    if mode != "dns" {
+        disallow(opts.dns_domain.is_some(), "dns_domain", "dns");
+        disallow(opts.dns_qtype.is_some(), "dns_qtype", "dns");
+        disallow(opts.dns_mode.is_some(), "dns_mode", "dns");
+    }
+}
+
+#[cfg(test)]
 fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol> {
+    let mut report = ValidationReport::default();
+    let p = validate_protocol(j, is_incoming, "protocol", &mut report);
+    if report.has_errors() {
+        return Err(Error::Config(report.format_errors_compact()));
+    }
+    Ok(p)
+}
+
+fn validate_protocol(
+    j: Option<JsonProtocol>,
+    is_incoming: bool,
+    prefix: &str,
+    report: &mut ValidationReport,
+) -> Protocol {
     let mut p = Protocol::default();
     if is_incoming {
         p.mode = "any".into();
     }
     let Some(j) = j else {
-        return Ok(p);
+        return p;
     };
+
+    if j.name.is_some() && j.mode.is_some() {
+        report.warn(
+            prefix,
+            "both 'name' and legacy 'mode' are set on protocol; 'name' takes precedence",
+            Some("use only 'name'"),
+        );
+    }
 
     if let Some(name) = j.name.or(j.mode) {
         let mode = name.trim().to_ascii_lowercase();
@@ -1198,34 +2288,87 @@ fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol
             "udp" | "tcp" | "icmp" | "gre" | "ipip" | "esp" | "tls" | "quic" | "dns"
         ) || (is_incoming && (mode.is_empty() || mode == "any"));
         if !valid {
-            return Err(Error::Config(format!(
-                "unsupported protocol '{}' (supported: udp, tcp, icmp, gre, ipip, esp, tls, quic, dns{})",
-                name,
-                if is_incoming { ", any" } else { "" }
-            )));
+            report.error(
+                format!("{}.name", prefix),
+                format!("unsupported protocol '{}'", name),
+                Some(if is_incoming {
+                    "supported: udp, tcp, icmp, gre, ipip, esp, tls, quic, dns, any"
+                } else {
+                    "supported: udp, tcp, icmp, gre, ipip, esp, tls, quic, dns ('any' is only valid on incoming)"
+                }),
+            );
+            return p;
         }
-        p.mode = mode;
+        p.mode = if mode.is_empty() { "any".into() } else { mode };
     }
 
     let opts = j.options.unwrap_or_default();
+    let opt_prefix = format!("{}.options", prefix);
+
+    // Reject options that don't belong to the selected protocol
+    check_protocol_option_compatibility(&p.mode, &opts, &opt_prefix, report);
 
     // Common IPv4 & padding options
     if let Some(ref v) = opts.ttl {
-        let (lo, hi) = parse_range_u8(v, (48, 128))?;
-        p.ttl_min = lo;
-        p.ttl_max = hi;
+        match parse_range_u8(v, (48, 128)) {
+            Ok((lo, hi)) => {
+                if lo == 1 {
+                    report.warn(
+                        format!("{}.ttl", opt_prefix),
+                        "TTL=1 will be dropped by the first L3 router hop",
+                        Some("use TTL >= 32 (e.g. '64' or '48-128') for routed networks"),
+                    );
+                }
+                p.ttl_min = lo;
+                p.ttl_max = hi;
+            }
+            Err(e) => report.error(
+                format!("{}.ttl", opt_prefix),
+                e.to_string(),
+                Some("use 1..=255, 'min-max' (e.g. '48-128'), or 'random'"),
+            ),
+        }
     }
-    if let Some(ref v) = opts.dscp.or(opts.tos) {
-        let val = parse_u32_value(v)
-            .and_then(|x| u8::try_from(x).ok())
-            .ok_or_else(|| Error::Config(format!("invalid dscp/tos '{}'", v)))?;
-        p.dscp_tos = val;
+
+    if opts.dscp.is_some() && opts.tos.is_some() {
+        report.error(
+            &opt_prefix,
+            "cannot specify both 'dscp' and 'tos' at the same time",
+            Some("use 'dscp' (0..=63, shifted into upper 6 bits) OR raw 'tos' (0..=255)"),
+        );
+    } else if let Some(ref v) = opts.dscp {
+        match parse_u32_value(v).and_then(|x| u8::try_from(x).ok()) {
+            Some(d) if d <= 63 => p.dscp_tos = d << 2,
+            _ => report.error(
+                format!("{}.dscp", opt_prefix),
+                format!("invalid dscp '{}' (must be 0..=63)", v),
+                Some("DSCP is a 6-bit value (e.g. 0, 10, 46 for EF)"),
+            ),
+        }
+    } else if let Some(ref v) = opts.tos {
+        match parse_u32_value(v).and_then(|x| u8::try_from(x).ok()) {
+            Some(t) => p.dscp_tos = t,
+            None => report.error(
+                format!("{}.tos", opt_prefix),
+                format!("invalid tos '{}' (must be 0..=255)", v),
+                None,
+            ),
+        }
     }
+
     if let Some(df) = opts.df {
         p.dont_fragment = df;
     }
     if let Some(ref id_mode) = opts.ip_id {
-        p.ip_id_random = id_mode.trim().eq_ignore_ascii_case("random");
+        match id_mode.trim().to_ascii_lowercase().as_str() {
+            "random" => p.ip_id_random = true,
+            "sequential" => p.ip_id_random = false,
+            other => report.error(
+                format!("{}.ip_id", opt_prefix),
+                format!("invalid ip_id mode '{}'", other),
+                Some("use 'sequential' or 'random'"),
+            ),
+        }
     }
     if let Some(min_p) = opts.pad_min {
         p.pad_min = min_p;
@@ -1236,10 +2379,14 @@ fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol
         p.pad_max = p.pad_min;
     }
     if p.pad_min > p.pad_max || p.pad_max > 256 {
-        return Err(Error::Config(format!(
-            "invalid padding bounds pad_min={} pad_max={} (must satisfy 0 <= pad_min <= pad_max <= 256)",
-            p.pad_min, p.pad_max
-        )));
+        report.error(
+            format!("{}.pad_max", opt_prefix),
+            format!(
+                "invalid padding bounds pad_min={} pad_max={} (must satisfy 0 <= pad_min <= pad_max <= 256)",
+                p.pad_min, p.pad_max
+            ),
+            None,
+        );
     }
 
     // UDP options
@@ -1248,30 +2395,96 @@ fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol
     }
 
     // TCP options
-    if let Some(f) = opts.flags {
-        p.flags = f;
+    if let Some(ref f) = opts.flags {
+        if let Err(msg) = validate_tcp_flags_strict(f) {
+            report.error(format!("{}.flags", opt_prefix), msg, None);
+        } else {
+            p.flags = f.clone();
+        }
     }
-    let seq_str = opts.seq.or(opts.tcp_seq);
-    if let Some(ref s) = seq_str {
-        p.tcp_seq_mode = match s.trim().to_ascii_lowercase().as_str() {
-            "random" => TcpSeqMode::Random,
-            "sequential" => TcpSeqMode::Sequential,
-            _ => TcpSeqMode::Fixed,
-        };
+    if opts.seq.is_some() && opts.tcp_seq.is_some() {
+        report.warn(
+            &opt_prefix,
+            "both 'seq' and 'tcp_seq' are set; 'seq' takes precedence",
+            Some("use only one of 'seq' or 'tcp_seq'"),
+        );
     }
-    if let Some(v) = opts.tcp_seq_base {
-        p.tcp_seq_base = parse_u32_value(&v).unwrap_or(0x1234_5678);
+    let seq_str = opts.seq.as_deref().or(opts.tcp_seq.as_deref());
+    if let Some(s) = seq_str {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "random" => p.tcp_seq_mode = TcpSeqMode::Random,
+            "sequential" => p.tcp_seq_mode = TcpSeqMode::Sequential,
+            "fixed" => p.tcp_seq_mode = TcpSeqMode::Fixed,
+            other => report.error(
+                format!("{}.tcp_seq", opt_prefix),
+                format!("invalid TCP seq mode '{}'", other),
+                Some("use 'fixed', 'sequential', or 'random'"),
+            ),
+        }
     }
-    if let Some(v) = opts.tcp_ack_base {
-        p.tcp_ack_base = parse_u32_value(&v).unwrap_or(0x8765_4321);
+    if let Some(ref v) = opts.tcp_seq_base {
+        match parse_u32_value(v) {
+            Some(n) => p.tcp_seq_base = n,
+            None => report.error(
+                format!("{}.tcp_seq_base", opt_prefix),
+                format!("invalid tcp_seq_base '{}'", v),
+                Some("use a 32-bit decimal or hex integer (e.g. '0x12345678')"),
+            ),
+        }
+    }
+    if let Some(ref v) = opts.tcp_ack_base {
+        match parse_u32_value(v) {
+            Some(n) => p.tcp_ack_base = n,
+            None => report.error(
+                format!("{}.tcp_ack_base", opt_prefix),
+                format!("invalid tcp_ack_base '{}'", v),
+                Some("use a 32-bit decimal or hex integer"),
+            ),
+        }
     }
     if let Some(ref v) = opts.window {
-        let (lo, hi) = parse_range_u16(v, (16384, 65535))?;
-        p.tcp_win_min = lo;
-        p.tcp_win_max = hi;
+        match parse_range_u16(v, (16384, 65535)) {
+            Ok((lo, hi)) => {
+                if lo == 0 {
+                    report.error(
+                        format!("{}.window", opt_prefix),
+                        "TCP window must be >= 1",
+                        Some("use e.g. 64240 or '16384-65535'"),
+                    );
+                } else {
+                    p.tcp_win_min = lo;
+                    p.tcp_win_max = hi;
+                }
+            }
+            Err(e) => report.error(
+                format!("{}.window", opt_prefix),
+                e.to_string(),
+                Some("use 1..=65535, 'min-max', or 'random'"),
+            ),
+        }
     }
-    p.tcp_mss = opts.tcp_mss;
-    p.tcp_wscale = opts.tcp_wscale.map(|w| w.min(14));
+    if let Some(mss) = opts.tcp_mss {
+        if !(68..=65495).contains(&mss) {
+            report.error(
+                format!("{}.tcp_mss", opt_prefix),
+                format!("tcp_mss {} must be between 68 and 65495", mss),
+                Some("typical Ethernet MSS is 1460"),
+            );
+        } else {
+            p.tcp_mss = Some(mss);
+        }
+    }
+    if let Some(wscale) = opts.tcp_wscale {
+        if wscale > 14 {
+            report.error(
+                format!("{}.tcp_wscale", opt_prefix),
+                format!("tcp_wscale {} exceeds RFC 7323 maximum of 14", wscale),
+                None,
+            );
+        } else {
+            p.tcp_wscale = Some(wscale);
+        }
+    }
     p.tcp_sack = opts.tcp_sack.unwrap_or(false);
     p.tcp_timestamps = opts.tcp_timestamps.unwrap_or(false);
 
@@ -1288,30 +2501,54 @@ fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol
         {
             p.icmp_id = None;
         } else {
-            let id = parse_u32_value(v)
-                .and_then(|x| u16::try_from(x).ok())
-                .ok_or_else(|| Error::Config(format!("invalid icmp_id '{}'", v)))?;
-            p.icmp_id = Some(id);
+            match parse_u32_value(v).and_then(|x| u16::try_from(x).ok()) {
+                Some(id) => p.icmp_id = Some(id),
+                None => report.error(
+                    format!("{}.icmp_id", opt_prefix),
+                    format!("invalid icmp_id '{}'", v),
+                    Some("use a u16 integer or 'random'"),
+                ),
+            }
         }
     }
     if let Some(ref s) = opts.icmp_seq {
-        p.icmp_seq_mode = match s.trim().to_ascii_lowercase().as_str() {
-            "random" => TcpSeqMode::Random,
-            "fixed" => TcpSeqMode::Fixed,
-            _ => TcpSeqMode::Sequential,
-        };
+        match s.trim().to_ascii_lowercase().as_str() {
+            "random" => p.icmp_seq_mode = TcpSeqMode::Random,
+            "fixed" => p.icmp_seq_mode = TcpSeqMode::Fixed,
+            "sequential" => p.icmp_seq_mode = TcpSeqMode::Sequential,
+            other => report.error(
+                format!("{}.icmp_seq", opt_prefix),
+                format!("invalid icmp_seq mode '{}'", other),
+                Some("use 'sequential', 'random', or 'fixed'"),
+            ),
+        }
     }
 
     // GRE options
     if let Some(ref v) = opts.gre_proto {
-        p.gre_proto = parse_u32_value(v)
-            .and_then(|x| u16::try_from(x).ok())
-            .ok_or_else(|| Error::Config(format!("invalid gre_proto '{}'", v)))?;
+        match parse_u32_value(v).and_then(|x| u16::try_from(x).ok()) {
+            Some(0) => report.error(
+                format!("{}.gre_proto", opt_prefix),
+                "gre_proto must be non-zero",
+                Some("use an EtherType like '0x0800' (IPv4) or '0x6558' (TEB)"),
+            ),
+            Some(gp) => p.gre_proto = gp,
+            None => report.error(
+                format!("{}.gre_proto", opt_prefix),
+                format!("invalid gre_proto '{}'", v),
+                Some("use a 16-bit EtherType such as '0x0800' or '0x6558'"),
+            ),
+        }
     }
     if let Some(ref v) = opts.gre_key {
-        p.gre_key = Some(
-            parse_u32_value(v).ok_or_else(|| Error::Config(format!("invalid gre_key '{}'", v)))?,
-        );
+        match parse_u32_value(v) {
+            Some(k) => p.gre_key = Some(k),
+            None => report.error(
+                format!("{}.gre_key", opt_prefix),
+                format!("invalid gre_key '{}'", v),
+                Some("use a 32-bit decimal or hex integer (e.g. '0x11223344')"),
+            ),
+        }
     }
     if let Some(seq) = opts.gre_seq {
         p.gre_seq = seq;
@@ -1319,19 +2556,45 @@ fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol
 
     // IPIP options
     if let Some(ref s) = opts.inner_src {
-        let ip: Ipv4Addr = s
-            .parse()
-            .map_err(|_| Error::Config(format!("invalid inner_src IPv4 '{}'", s)))?;
-        p.inner_src = Some(u32::from(ip));
+        match s.parse::<Ipv4Addr>() {
+            Ok(ip) if !is_bad_unicast_ipv4(ip) => p.inner_src = Some(u32::from(ip)),
+            Ok(_) => report.error(
+                format!("{}.inner_src", opt_prefix),
+                format!("inner_src '{}' must be a unicast IPv4 address", s),
+                None,
+            ),
+            Err(_) => report.error(
+                format!("{}.inner_src", opt_prefix),
+                format!("invalid inner_src IPv4 '{}'", s),
+                None,
+            ),
+        }
     }
     if let Some(ref s) = opts.inner_dst {
-        let ip: Ipv4Addr = s
-            .parse()
-            .map_err(|_| Error::Config(format!("invalid inner_dst IPv4 '{}'", s)))?;
-        p.inner_dst = Some(u32::from(ip));
+        match s.parse::<Ipv4Addr>() {
+            Ok(ip) if !is_bad_unicast_ipv4(ip) => p.inner_dst = Some(u32::from(ip)),
+            Ok(_) => report.error(
+                format!("{}.inner_dst", opt_prefix),
+                format!("inner_dst '{}' must be a unicast IPv4 address", s),
+                None,
+            ),
+            Err(_) => report.error(
+                format!("{}.inner_dst", opt_prefix),
+                format!("invalid inner_dst IPv4 '{}'", s),
+                None,
+            ),
+        }
     }
     if let Some(t) = opts.inner_ttl {
-        p.inner_ttl = t.max(1);
+        if t == 0 {
+            report.error(
+                format!("{}.inner_ttl", opt_prefix),
+                "inner_ttl must be between 1 and 255",
+                None,
+            );
+        } else {
+            p.inner_ttl = t;
+        }
     }
 
     // ESP options
@@ -1341,48 +2604,110 @@ fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol
         {
             p.esp_spi = None;
         } else {
-            let spi = parse_u32_value(v)
-                .ok_or_else(|| Error::Config(format!("invalid esp_spi '{}'", v)))?;
-            p.esp_spi = Some(spi);
+            match parse_u32_value(v) {
+                Some(spi) => {
+                    if spi < 256 {
+                        report.warn(
+                            format!("{}.esp_spi", opt_prefix),
+                            format!("esp_spi {} is in the RFC 4303 reserved range (0..255)", spi),
+                            Some("prefer a value >= 256 (e.g. '0x1234abcd')"),
+                        );
+                    }
+                    p.esp_spi = Some(spi);
+                }
+                None => report.error(
+                    format!("{}.esp_spi", opt_prefix),
+                    format!("invalid esp_spi '{}'", v),
+                    Some("use a 32-bit decimal/hex integer or 'random'"),
+                ),
+            }
         }
     }
     if let Some(ref s) = opts.esp_seq {
-        p.esp_seq_random = s.trim().eq_ignore_ascii_case("random");
+        match s.trim().to_ascii_lowercase().as_str() {
+            "random" => p.esp_seq_random = true,
+            "sequential" => p.esp_seq_random = false,
+            other => report.error(
+                format!("{}.esp_seq", opt_prefix),
+                format!("invalid esp_seq mode '{}'", other),
+                Some("use 'sequential' or 'random'"),
+            ),
+        }
     }
 
     // TLS record options
     if let Some(rt) = opts.tls_record_type {
         if !(0x14..=0x17).contains(&rt) {
-            return Err(Error::Config(format!(
-                "invalid tls_record_type {} (expected 20..=23 / 0x14..=0x17)",
-                rt
-            )));
+            report.error(
+                format!("{}.tls_record_type", opt_prefix),
+                format!(
+                    "invalid tls_record_type {} (expected 20..=23 / 0x14..=0x17)",
+                    rt
+                ),
+                Some("use 23 (Application Data) for normal TLS traffic"),
+            );
+        } else {
+            p.tls_record_type = rt;
         }
-        p.tls_record_type = rt;
     }
     if let Some(ref v) = opts.tls_version {
-        p.tls_version = parse_tls_version(v)?;
+        match parse_tls_version(v) {
+            Ok(ver) => p.tls_version = ver,
+            Err(e) => report.error(
+                format!("{}.tls_version", opt_prefix),
+                e.to_string(),
+                Some("use '1.2', '1.3', or '0x0303'"),
+            ),
+        }
     }
 
     // QUIC short-header options
     if let Some(ref hex) = opts.quic_dcid {
-        let bytes = parse_hex_bytes(hex)?;
-        if !(4..=20).contains(&bytes.len()) {
-            return Err(Error::Config(format!(
-                "quic_dcid length {} must be between 4 and 20 bytes",
-                bytes.len()
-            )));
+        match parse_hex_bytes(hex) {
+            Ok(bytes) => {
+                if !(4..=20).contains(&bytes.len()) {
+                    report.error(
+                        format!("{}.quic_dcid", opt_prefix),
+                        format!(
+                            "quic_dcid length {} must be between 4 and 20 bytes",
+                            bytes.len()
+                        ),
+                        Some("provide 8..40 hex characters (e.g. '0102030405060708')"),
+                    );
+                } else {
+                    if let Some(explicit_len) = opts.quic_dcid_len {
+                        if explicit_len as usize != bytes.len() {
+                            report.error(
+                                format!("{}.quic_dcid_len", opt_prefix),
+                                format!(
+                                    "quic_dcid_len ({}) disagrees with quic_dcid length ({} bytes)",
+                                    explicit_len,
+                                    bytes.len()
+                                ),
+                                Some("omit quic_dcid_len when specifying an explicit quic_dcid"),
+                            );
+                        }
+                    }
+                    p.quic_dcid_len = bytes.len();
+                    p.quic_dcid = Some(bytes);
+                }
+            }
+            Err(e) => report.error(
+                format!("{}.quic_dcid", opt_prefix),
+                e.to_string(),
+                Some("provide an even-length hex string of 4..20 bytes"),
+            ),
         }
-        p.quic_dcid_len = bytes.len();
-        p.quic_dcid = Some(bytes);
     } else if let Some(len) = opts.quic_dcid_len {
         if !(4..=20).contains(&len) {
-            return Err(Error::Config(format!(
-                "quic_dcid_len {} must be between 4 and 20",
-                len
-            )));
+            report.error(
+                format!("{}.quic_dcid_len", opt_prefix),
+                format!("quic_dcid_len {} must be between 4 and 20", len),
+                None,
+            );
+        } else {
+            p.quic_dcid_len = len as usize;
         }
-        p.quic_dcid_len = len as usize;
     }
     if let Some(spin) = opts.quic_spin {
         p.quic_spin = spin;
@@ -1390,73 +2715,211 @@ fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol
 
     // DNS EDNS0 options
     if let Some(ref dom) = opts.dns_domain {
-        let trimmed = dom.trim();
-        if trimmed.is_empty() || trimmed.len() > 253 {
-            return Err(Error::Config(format!("invalid dns_domain '{}'", dom)));
+        match validate_dns_domain(dom) {
+            Ok(clean) => p.dns_domain = clean,
+            Err(msg) => report.error(
+                format!("{}.dns_domain", opt_prefix),
+                msg,
+                Some("use a valid hostname such as 'cdn.example.com'"),
+            ),
         }
-        p.dns_domain = trimmed.to_owned();
     }
     if let Some(qt) = opts.dns_qtype {
-        p.dns_qtype = qt;
+        if qt == 0 {
+            report.error(
+                format!("{}.dns_qtype", opt_prefix),
+                "dns_qtype must be >= 1 (e.g. 1=A, 16=TXT, 28=AAAA)",
+                None,
+            );
+        } else {
+            p.dns_qtype = qt;
+        }
     }
     if let Some(ref m) = opts.dns_mode {
-        p.dns_is_response = m.trim().eq_ignore_ascii_case("response");
+        match m.trim().to_ascii_lowercase().as_str() {
+            "query" => p.dns_is_response = false,
+            "response" => p.dns_is_response = true,
+            other => report.error(
+                format!("{}.dns_mode", opt_prefix),
+                format!("invalid dns_mode '{}'", other),
+                Some("use 'query' or 'response'"),
+            ),
+        }
     }
 
-    Ok(p)
+    p
 }
 
-fn build_peer(j: JsonPeer, policy: &[FirewallRule], interfaces: &[Interface]) -> Result<Peer> {
+fn is_bad_unicast_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast()
+}
+
+fn validate_peer(
+    j: JsonPeer,
+    prefix: &str,
+    mode: Mode,
+    policy: &[FirewallRule],
+    interfaces: &[Interface],
+    report: &mut ValidationReport,
+) -> Option<Peer> {
+    let mut ok = true;
+
     if j.hid.len() != HID_LEN {
-        return Err(Error::Config(format!(
-            "peer hid '{}' must be exactly {} bytes",
-            j.hid, HID_LEN
-        )));
-    }
-    if !j.hid.is_ascii() {
-        return Err(Error::Config(format!(
-            "peer hid '{}' must contain only ASCII characters",
-            j.hid
-        )));
+        report.error(
+            format!("{}.hid", prefix),
+            format!("peer hid '{}' must be exactly {} bytes", j.hid, HID_LEN),
+            Some("generate a valid 10-char HID with: evasion gen-hid"),
+        );
+        ok = false;
+    } else if !j.hid.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        report.error(
+            format!("{}.hid", prefix),
+            format!(
+                "peer hid '{}' must contain only printable ASCII characters without spaces",
+                j.hid
+            ),
+            Some("generate a valid HID with: evasion gen-hid"),
+        );
+        ok = false;
     }
 
-    let addr_be = parse_ipv4_be(&j.address)
-        .ok_or_else(|| Error::Config(format!("invalid peer address '{}'", j.address)))?;
+    let addr_be = match j.address.parse::<Ipv4Addr>() {
+        Ok(ip) => {
+            if is_bad_unicast_ipv4(ip) {
+                report.error(
+                    format!("{}.address", prefix),
+                    format!(
+                        "peer address '{}' must be a unicast IPv4 address",
+                        j.address
+                    ),
+                    Some("set peers[].address to the remote node's IPv4 address"),
+                );
+                ok = false;
+                0
+            } else {
+                u32::from(ip).to_be()
+            }
+        }
+        Err(_) => {
+            report.error(
+                format!("{}.address", prefix),
+                format!("invalid peer address '{}'", j.address),
+                Some("set peers[].address to a valid IPv4 address (e.g. '198.51.100.1')"),
+            );
+            ok = false;
+            0
+        }
+    };
 
     let policy_tag = j.policy.clone().unwrap_or_default();
-    let interface_tag = j.interface.clone().unwrap_or_default();
     let policy_index = if policy_tag.is_empty() {
+        if !policy.is_empty() {
+            report.warn(
+                format!("{}.policy", prefix),
+                format!(
+                    "peer '{}' has no policy set; default UDP behavior will be used",
+                    j.hid
+                ),
+                Some("set peers[].policy to one of your configured policy[].tag names"),
+            );
+        }
         -1
     } else {
-        policy
-            .iter()
-            .position(|r| r.tag == policy_tag)
-            .map(|i| i as i32)
-            .ok_or_else(|| {
-                Error::Config(format!("peer references unknown policy '{}'", policy_tag))
-            })?
-    };
-    let interface_index = if interface_tag.is_empty() {
-        -1
-    } else {
-        interfaces
-            .iter()
-            .position(|i| i.tag == interface_tag)
-            .map(|i| i as i32)
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "peer references unknown interface '{}'",
-                    interface_tag
-                ))
-            })?
+        match policy.iter().position(|r| r.tag == policy_tag) {
+            Some(i) => i as i32,
+            None => {
+                let avail: Vec<&str> = policy.iter().map(|r| r.tag.as_str()).collect();
+                let hint = if avail.is_empty() {
+                    "define a matching rule under top-level policy[]".to_string()
+                } else {
+                    format!("available policy tags: {}", avail.join(", "))
+                };
+                report.error(
+                    format!("{}.policy", prefix),
+                    format!("peer references unknown policy '{}'", policy_tag),
+                    Some(&hint),
+                );
+                ok = false;
+                -1
+            }
+        }
     };
 
-    let mut forwards = Vec::new();
-    for jf in j.forwards.unwrap_or_default() {
-        forwards.push(build_forwarder(jf)?);
+    let interface_tag = j.interface.clone().unwrap_or_default();
+    let interface_index = if interface_tag.is_empty() {
+        if interfaces.len() > 1 {
+            report.warn(
+                format!("{}.interface", prefix),
+                format!(
+                    "peer '{}' has no interface set; defaulting to interfaces[0] ('{}')",
+                    j.hid, interfaces[0].tag
+                ),
+                Some("explicitly set peers[].interface when multiple interfaces are configured"),
+            );
+        }
+        -1
+    } else {
+        match interfaces.iter().position(|i| i.tag == interface_tag) {
+            Some(i) => i as i32,
+            None => {
+                let avail: Vec<&str> = interfaces.iter().map(|i| i.tag.as_str()).collect();
+                let hint = if avail.is_empty() {
+                    "define a matching interface under interfaces[]".to_string()
+                } else {
+                    format!("available interface tags: {}", avail.join(", "))
+                };
+                report.error(
+                    format!("{}.interface", prefix),
+                    format!("peer references unknown interface '{}'", interface_tag),
+                    Some(&hint),
+                );
+                ok = false;
+                -1
+            }
+        }
+    };
+
+    let raw_forwards = j.forwards.unwrap_or_default();
+    if mode == Mode::Server && !raw_forwards.is_empty() {
+        report.error(
+            format!("{}.forwards", prefix),
+            format!(
+                "server peer '{}' defines {} forward(s), but forwards belong only in client config",
+                j.hid,
+                raw_forwards.len()
+            ),
+            Some("remove 'forwards' from server config and configure them on the client instead"),
+        );
+        ok = false;
+    } else if raw_forwards.len() > MAX_FORWARDERS_PER_PEER {
+        report.error(
+            format!("{}.forwards", prefix),
+            format!(
+                "peer '{}' has {} forwards (maximum per peer is {})",
+                j.hid,
+                raw_forwards.len(),
+                MAX_FORWARDERS_PER_PEER
+            ),
+            None,
+        );
+        ok = false;
     }
 
-    Ok(Peer {
+    let mut forwards = Vec::with_capacity(raw_forwards.len());
+    for (fidx, jf) in raw_forwards.into_iter().enumerate() {
+        let fpath = format!("{}.forwards[{}]", prefix, fidx);
+        if let Some(fwd) = validate_forwarder(jf, &fpath, report) {
+            forwards.push(fwd);
+        } else {
+            ok = false;
+        }
+    }
+
+    if !ok {
+        return None;
+    }
+
+    Some(Peer {
         hid: j.hid,
         address: j.address,
         addr_be,
@@ -1480,46 +2943,124 @@ fn parse_forward_protocol(raw: Option<&str>) -> Result<ForwardProtocol> {
     }
 }
 
+#[cfg(test)]
 fn build_forwarder(j: JsonForwarder) -> Result<Forwarder> {
-    let bind = parse_host_port(&j.bind, "forwarder.bind")?;
-    let redirect = parse_host_port(&j.redirect, "forwarder.redirect")?;
-    if redirect.port == 0 {
-        return Err(Error::Config(
-            "forwarder.redirect port must be between 1 and 65535".into(),
-        ));
+    let mut report = ValidationReport::default();
+    let fwd = validate_forwarder(j, "forwarder", &mut report);
+    if report.has_errors() {
+        return Err(Error::Config(report.format_errors_compact()));
     }
-    let protocol = parse_forward_protocol(j.protocol.as_deref())?;
-    Ok(Forwarder {
-        bind,
-        redirect,
+    fwd.ok_or_else(|| Error::Config("invalid forwarder".into()))
+}
+
+fn validate_forwarder(
+    j: JsonForwarder,
+    prefix: &str,
+    report: &mut ValidationReport,
+) -> Option<Forwarder> {
+    let mut ok = true;
+
+    let bind = match parse_host_port(&j.bind, "forwarder.bind") {
+        Ok(ep) => {
+            let ip = Ipv4Addr::from(ipv4_be_to_host(ep.addr_be));
+            if ip.is_broadcast() || ip.is_multicast() {
+                report.error(
+                    format!("{}.bind", prefix),
+                    format!(
+                        "cannot bind forwarder to broadcast/multicast IP '{}'",
+                        ep.address
+                    ),
+                    Some("use '127.0.0.1:<port>', '0.0.0.0:<port>', or a local interface IP"),
+                );
+                ok = false;
+            }
+            if ep.port == 0 {
+                report.warn(
+                    format!("{}.bind", prefix),
+                    "forward bind port is 0 (OS will pick an ephemeral port)",
+                    Some("set an explicit local listen port such as 1080 or 51820"),
+                );
+            }
+            Some(ep)
+        }
+        Err(e) => {
+            report.error(
+                format!("{}.bind", prefix),
+                e.to_string(),
+                Some("format must be 'IPv4:port' (e.g. '127.0.0.1:1080' or '0.0.0.0:51820')"),
+            );
+            ok = false;
+            None
+        }
+    };
+
+    let redirect = match parse_host_port(&j.redirect, "forwarder.redirect") {
+        Ok(ep) => {
+            let ip = Ipv4Addr::from(ipv4_be_to_host(ep.addr_be));
+            if is_bad_unicast_ipv4(ip) {
+                report.error(
+                    format!("{}.redirect", prefix),
+                    format!(
+                        "forwarder.redirect IP '{}' must be a reachable unicast IPv4 address",
+                        ep.address
+                    ),
+                    Some("use the target service IP on the server side (e.g. '127.0.0.1:1080')"),
+                );
+                ok = false;
+            }
+            if ep.port == 0 {
+                report.error(
+                    format!("{}.redirect", prefix),
+                    "forwarder.redirect port must be between 1 and 65535",
+                    None,
+                );
+                ok = false;
+            }
+            Some(ep)
+        }
+        Err(e) => {
+            report.error(
+                format!("{}.redirect", prefix),
+                e.to_string(),
+                Some("format must be 'IPv4:port' (e.g. '127.0.0.1:51820')"),
+            );
+            ok = false;
+            None
+        }
+    };
+
+    let protocol = match parse_forward_protocol(j.protocol.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            report.error(
+                format!("{}.protocol", prefix),
+                e.to_string(),
+                Some("use 'udp' (default), 'tcp', or 'both'"),
+            );
+            ok = false;
+            ForwardProtocol::Udp
+        }
+    };
+
+    if !ok {
+        return None;
+    }
+
+    Some(Forwarder {
+        bind: bind?,
+        redirect: redirect?,
         protocol,
     })
 }
 
-fn build_fastpath(j: JsonFastpath) -> FastpathSettings {
-    FastpathSettings {
-        mode: j.mode.unwrap_or_else(|| "auto".into()),
-        zero_copy: j.zero_copy.unwrap_or(false),
-        busy_poll: j.busy_poll.unwrap_or(false),
-        queues: j.queues.unwrap_or(1),
+#[cfg(test)]
+fn build_api(j: JsonApi) -> Result<ApiEndpoint> {
+    let mut report = ValidationReport::default();
+    let api = validate_api(j, &mut report);
+    if report.has_errors() {
+        return Err(Error::Config(report.format_errors_compact()));
     }
-}
-
-fn build_logger(j: JsonLogger) -> LoggerSettings {
-    let (rotate_size_mb, rotate_keep) = if let Some(rot) = j.rotate {
-        (rot.max_size_mb.unwrap_or(0), rot.keep.unwrap_or(5))
-    } else {
-        (0, 5)
-    };
-    LoggerSettings {
-        level: j.level.unwrap_or_else(|| "info".into()),
-        driver: j.driver.unwrap_or_else(|| "console".into()),
-        file_path: j.file.unwrap_or_default(),
-        format: j.format.unwrap_or_else(|| "text".into()),
-        rotate_size_mb,
-        rotate_keep,
-        r#async: j.r#async.unwrap_or(true),
-    }
+    Ok(api)
 }
 
 // ---- helpers ----
@@ -1531,6 +3072,9 @@ fn parse_mac(s: &str) -> Result<[u8; 6]> {
     }
     let mut mac = [0u8; 6];
     for (i, p) in parts.iter().enumerate() {
+        if p.is_empty() || p.len() > 2 {
+            return Err(Error::Config(format!("invalid MAC '{}'", s)));
+        }
         mac[i] =
             u8::from_str_radix(p, 16).map_err(|_| Error::Config(format!("invalid MAC '{}'", s)))?;
     }
@@ -1579,6 +3123,18 @@ fn detect_iface_mac(name: &str) -> Option<[u8; 6]> {
 fn detect_iface_index(name: &str) -> Option<i32> {
     let ifr = ioctl_ifreq(name, libc::SIOCGIFINDEX as _)?;
     Some(unsafe { ifr.ifr_ifru.ifru_ifindex })
+}
+
+fn detect_iface_mtu(name: &str) -> Option<u32> {
+    let ifr = ioctl_ifreq(name, libc::SIOCGIFMTU as _)?;
+    let mtu = unsafe { ifr.ifr_ifru.ifru_mtu };
+    u32::try_from(mtu).ok()
+}
+
+fn detect_iface_is_up(name: &str) -> Option<bool> {
+    let ifr = ioctl_ifreq(name, libc::SIOCGIFFLAGS as _)?;
+    let flags = unsafe { ifr.ifr_ifru.ifru_flags as u32 };
+    Some((flags & (libc::IFF_UP as u32)) != 0)
 }
 
 fn detect_iface_ipv4(name: &str) -> Option<u32> {
@@ -1740,10 +3296,11 @@ fn load_provider_file_in(subnets: &mut Vec<Cidr>, base_dir: &Path, path: &str) -
     Ok(())
 }
 
-fn parse_strategy(s: Option<&str>) -> SelectStrategy {
-    match s {
-        Some("random") => SelectStrategy::Random,
-        _ => SelectStrategy::RoundRobin,
+fn parse_strategy_strict(s: &str) -> Option<SelectStrategy> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "random" => Some(SelectStrategy::Random),
+        "round_robin" => Some(SelectStrategy::RoundRobin),
+        _ => None,
     }
 }
 
@@ -1912,12 +3469,8 @@ mod tests {
     #[test]
     fn test_build_config_rejects_empty_interfaces_and_long_iface_name() {
         let j = JsonConfig {
-            api: None,
-            peers: None,
-            policy: None,
             interfaces: Some(vec![]),
-            fastpath: None,
-            logger: None,
+            ..Default::default()
         };
         assert!(build_config(j, Mode::Server, Path::new("test.json")).is_err());
         assert!(detect_iface_index("a_very_long_nic_name").is_none());
@@ -1948,6 +3501,7 @@ mod tests {
     #[test]
     fn test_forward_protocol_default_valid_and_invalid() {
         let def = build_forwarder(JsonForwarder {
+            _comment: None,
             bind: "0.0.0.0:9000".into(),
             redirect: "192.168.1.100:9000".into(),
             protocol: None,
@@ -1958,6 +3512,7 @@ mod tests {
         assert!(!def.protocol.allows_tcp());
 
         let tcp = build_forwarder(JsonForwarder {
+            _comment: None,
             bind: "0.0.0.0:8443".into(),
             redirect: "192.168.1.100:443".into(),
             protocol: Some("TCP".into()),
@@ -1968,6 +3523,7 @@ mod tests {
         assert!(tcp.protocol.allows_tcp());
 
         let both = build_forwarder(JsonForwarder {
+            _comment: None,
             bind: "0.0.0.0:5353".into(),
             redirect: "192.168.1.100:53".into(),
             protocol: Some("both".into()),
@@ -1978,6 +3534,7 @@ mod tests {
         assert!(both.protocol.allows_tcp());
 
         assert!(build_forwarder(JsonForwarder {
+            _comment: None,
             bind: "0.0.0.0:9000".into(),
             redirect: "192.168.1.100:9000".into(),
             protocol: Some("sctp".into()),
@@ -1985,6 +3542,7 @@ mod tests {
         .is_err());
 
         assert!(build_forwarder(JsonForwarder {
+            _comment: None,
             bind: "0.0.0.0:9000".into(),
             redirect: "192.168.1.100:0".into(),
             protocol: Some("udp".into()),
@@ -2070,10 +3628,19 @@ mod tests {
             ..Default::default()
         }))
         .is_err());
+
+        // Explicitly empty ciphers list when enabled rejected
+        assert!(build_encryption(Some(JsonEncryption {
+            enabled: Some(true),
+            ciphers: Some(vec![]),
+            ..Default::default()
+        }))
+        .is_err());
     }
 
     #[test]
     fn test_extended_protocols_and_header_options_parsing() {
+        // Common options work on all 9 protocols
         for name in [
             "udp", "tcp", "icmp", "gre", "ipip", "esp", "tls", "quic", "dns",
         ] {
@@ -2088,17 +3655,6 @@ mod tests {
                         ip_id: Some("random".into()),
                         pad_min: Some(4),
                         pad_max: Some(32),
-                        window: Some(serde_json::json!("16384-65535")),
-                        tcp_mss: Some(1460),
-                        tcp_wscale: Some(7),
-                        tcp_sack: Some(true),
-                        tcp_timestamps: Some(true),
-                        gre_key: Some(serde_json::json!("0x12345678")),
-                        gre_seq: Some(true),
-                        esp_spi: Some(serde_json::json!("0xdeadbeef")),
-                        tls_version: Some(serde_json::json!("1.3")),
-                        quic_dcid: Some("0102030405060708".into()),
-                        dns_domain: Some("static.example.org".into()),
                         ..Default::default()
                     }),
                 }),
@@ -2107,12 +3663,102 @@ mod tests {
             .unwrap();
             assert_eq!(p.mode, name);
             assert_eq!((p.ttl_min, p.ttl_max), (48, 128));
-            assert_eq!((p.tcp_win_min, p.tcp_win_max), (16384, 65535));
-            assert_eq!(p.gre_key, Some(0x1234_5678));
-            assert_eq!(p.esp_spi, Some(0xDEAD_BEEF));
-            assert_eq!(p.tls_version, 0x0303);
-            assert_eq!(p.quic_dcid_len, 8);
+            // DSCP 46 (EF) is shifted into the upper 6 bits: 46 << 2 = 184 (0xB8).
+            assert_eq!(p.dscp_tos, 46 << 2);
         }
+
+        // Protocol-specific options succeed on their matching protocols
+        let tcp = build_protocol(
+            Some(JsonProtocol {
+                name: Some("tcp".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    flags: Some("psh+ack".into()),
+                    window: Some(serde_json::json!("16384-65535")),
+                    tcp_mss: Some(1460),
+                    tcp_wscale: Some(7),
+                    tcp_sack: Some(true),
+                    tcp_timestamps: Some(true),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!((tcp.tcp_win_min, tcp.tcp_win_max), (16384, 65535));
+
+        let gre = build_protocol(
+            Some(JsonProtocol {
+                name: Some("gre".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    gre_key: Some(serde_json::json!("0x12345678")),
+                    gre_seq: Some(true),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(gre.gre_key, Some(0x1234_5678));
+
+        let esp = build_protocol(
+            Some(JsonProtocol {
+                name: Some("esp".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    esp_spi: Some(serde_json::json!("0xdeadbeef")),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(esp.esp_spi, Some(0xDEAD_BEEF));
+
+        let tls = build_protocol(
+            Some(JsonProtocol {
+                name: Some("tls".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    tls_version: Some(serde_json::json!("1.3")),
+                    tcp_mss: Some(1460),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tls.tls_version, 0x0303);
+
+        let quic = build_protocol(
+            Some(JsonProtocol {
+                name: Some("quic".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    quic_dcid: Some("0102030405060708".into()),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(quic.quic_dcid_len, 8);
+
+        let dns = build_protocol(
+            Some(JsonProtocol {
+                name: Some("dns".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    dns_domain: Some("static.example.org".into()),
+                    dns_mode: Some("query".into()),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dns.dns_domain, "static.example.org");
 
         // Unknown protocol rejected
         assert!(build_protocol(
@@ -2124,5 +3770,160 @@ mod tests {
             false,
         )
         .is_err());
+
+        // Mismatched protocol option rejected (e.g. quic_dcid on udp)
+        assert!(build_protocol(
+            Some(JsonProtocol {
+                name: Some("udp".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    quic_dcid: Some("0102030405060708".into()),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .is_err());
+
+        // Conflicting dscp + tos rejected
+        assert!(build_protocol(
+            Some(JsonProtocol {
+                name: Some("udp".into()),
+                mode: None,
+                options: Some(JsonProtocolOptions {
+                    dscp: Some(serde_json::json!(46)),
+                    tos: Some(serde_json::json!(184)),
+                    ..Default::default()
+                }),
+            }),
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_strict_validation_rejects_typos_and_misconfigurations() {
+        // 1. Unknown JSON key (typo) rejected via deny_unknown_fields
+        let (_, rep) = validate_str(
+            r#"{ "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gatway_mac": "aa:bb:cc:dd:ee:ff" }] }"#,
+            Mode::Server,
+            false,
+        );
+        assert!(rep.has_errors());
+        assert!(rep.format_human().contains("unknown field"));
+
+        // 2. Server-side forwards rejected
+        let (_, rep) = validate_str(
+            r#"{
+                "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:00:00:00:00:01" }],
+                "policy": [{ "tag": "default" }],
+                "peers": [{
+                    "hid": "client0001",
+                    "address": "198.51.100.2",
+                    "policy": "default",
+                    "interface": "wan",
+                    "forwards": [{ "bind": "127.0.0.1:1080", "redirect": "127.0.0.1:1080", "protocol": "tcp" }]
+                }]
+            }"#,
+            Mode::Server,
+            false,
+        );
+        assert!(rep.has_errors());
+        assert!(rep
+            .format_human()
+            .contains("forwards belong only in client config"));
+
+        // 3. Client-side forward bind collision rejected (0.0.0.0:1080 tcp overlaps 127.0.0.1:1080 both)
+        let (_, rep) = validate_str(
+            r#"{
+                "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:00:00:00:00:01" }],
+                "policy": [{ "tag": "default" }],
+                "peers": [{
+                    "hid": "server0001",
+                    "address": "198.51.100.1",
+                    "policy": "default",
+                    "interface": "wan",
+                    "forwards": [
+                        { "bind": "0.0.0.0:1080", "redirect": "127.0.0.1:1080", "protocol": "tcp" },
+                        { "bind": "127.0.0.1:1080", "redirect": "127.0.0.1:1081", "protocol": "both" }
+                    ]
+                }]
+            }"#,
+            Mode::Client,
+            false,
+        );
+        assert!(rep.has_errors());
+        assert!(rep.format_human().contains("conflicts with"));
+
+        // 4. Multiple errors collected in one pass (bad MAC, bad strategy, bad logger, bad flags, duplicate tags)
+        let (_, rep) = validate_str(
+            r#"{
+                "logger": { "level": "loud", "driver": "file", "format": "xml" },
+                "fastpath": { "mode": "turbo", "queues": 0 },
+                "interfaces": [
+                    { "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "ff:ff:ff:ff:ff:ff" },
+                    { "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:00:00:00:00:01" }
+                ],
+                "policy": [
+                    {
+                        "tag": "p1",
+                        "outgoing": {
+                            "source": { "subnets": ["10.0.0.0/8"], "exclude_private": true, "strategy": "round-robin" },
+                            "protocol": { "name": "tcp", "options": { "flags": "psh+ak", "tcp_wscale": 99, "window": 0 } }
+                        }
+                    },
+                    { "tag": "p1" }
+                ],
+                "peers": [
+                    { "hid": "bad hid!  ", "address": "0.0.0.0", "policy": "p1", "interface": "wan" }
+                ]
+            }"#,
+            Mode::Server,
+            false,
+        );
+        assert!(
+            rep.error_count() >= 10,
+            "expected multi-diagnostic collection (>=10 errors), got {}:\n{}",
+            rep.error_count(),
+            rep.format_human()
+        );
+
+        // 5. Offline validation succeeds cleanly for a well-formed config even when eth0 doesn't exist
+        let (cfg, rep) = validate_str(
+            r#"{
+                "_comment": "valid offline client config",
+                "api": { "enabled": true, "address": "127.0.0.1", "port": 8081, "token": "a-very-strong-random-token-1234" },
+                "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:11:22:33:44:55", "fragment_size": 1400 }],
+                "policy": [{
+                    "tag": "wg",
+                    "encryption": { "enabled": false },
+                    "outgoing": {
+                        "source": { "subnets": ["198.51.100.0/24"], "strategy": "round_robin", "ports": { "dst": [443] } },
+                        "protocol": { "name": "quic", "options": { "quic_dcid": "0102030405060708", "ttl": "64" } }
+                    },
+                    "incoming": {
+                        "source": { "subnets": ["0.0.0.0/0"] },
+                        "protocol": { "name": "quic", "options": { "quic_dcid": "0102030405060708" } }
+                    }
+                }],
+                "peers": [{
+                    "hid": "wgserver01",
+                    "address": "203.0.113.10",
+                    "policy": "wg",
+                    "interface": "wan",
+                    "forwards": [{ "bind": "127.0.0.1:51820", "redirect": "127.0.0.1:51820", "protocol": "udp" }]
+                }]
+            }"#,
+            Mode::Client,
+            false,
+        );
+        assert!(cfg.is_some(), "unexpected errors:\n{}", rep.format_human());
+        assert_eq!(rep.error_count(), 0);
+        assert_eq!(
+            rep.warning_count(),
+            0,
+            "unexpected warnings:\n{}",
+            rep.format_human()
+        );
     }
 }
