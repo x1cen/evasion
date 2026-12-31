@@ -109,23 +109,35 @@ Uses `getrandom(2)` with a charset that excludes ambiguous characters (`0/O`, `1
 ---
 
 #### `check-config`
-Validate a config file and print a summary. Exits `0` on success, `1` on error. Does **not** start the daemon.
+Validate a config file with strict schema checking (rejecting typos/unknown keys, mismatched protocol options, server-side forwards, and bind port collisions), print all errors/warnings with actionable hints, and display a config summary. Exits `0` on success, `1` on error. Does **not** start the daemon.
 
 ```bash
 evasion check-config --config examples/server.json --mode server
 evasion check-config --config examples/client.json --mode client
+
+# Validate on a workstation or in CI without probing local host NICs
+evasion check-config --config examples/scenarios/wireguard-quic/client.json --mode client --offline
+
+# Treat warnings (e.g. placeholder tokens or missing gateway_mac) as errors
+evasion check-config --config my-server.json --mode server --offline --strict
 ```
 
 ```
 Options:
   -c, --config <CONFIG>  Path to config file [default: config.json]
   -m, --mode <MODE>      client | server [default: server]
+      --offline          Validate schema, options, policies, and forwards without probing local host NICs
+      --strict           Treat configuration warnings as errors (non-zero exit code)
 ```
 
 Example output:
 ```
-config: OK
-INFO config loaded: mode=Server peers=2 policy_rules=2 interfaces=1
+config: OK (0 errors, 0 warnings, offline mode)
+  mode=Client interfaces=1 policy=1 peers=1
+  interface 'wan': in=eth0 out=eth0 frag=1400
+  policy 'wg_quic': out=quic in=quic encryption=off
+  peer 'wgquic0001': addr=198.51.100.10 policy='wg_quic' iface='wan' forwards=1
+    forward 127.0.0.1:51820 -> 127.0.0.1:51820 (udp)
 ```
 
 ---
@@ -187,7 +199,7 @@ fastpath: AF_XDP fastpath compiled as stub (not yet implemented; falling back to
 
 ## Configuration
 
-See [`examples/`](examples/) for annotated server and client configs.
+See [`examples/`](examples/) for annotated server/client starter configs and ready-to-use scenario pairs in [`examples/scenarios/`](examples/scenarios/) (WireGuard over QUIC, encrypted SOCKS5 over TLS 1.3, GRE site-to-site with `ascon-128a`, IPsec ESP with `aes-128-gcm`, asymmetric DNS EDNS0, and dual-NIC CIDR rotation).
 
 ### Top-level keys
 
@@ -294,6 +306,23 @@ Runs on `127.0.0.1:9090` by default when `api.enabled` is `true`. All endpoints 
                  │  build/frag│  lock-free buf │
                  └────────────┴────────────────┘
 ```
+
+---
+
+## Benchmarks & Stress Testing
+
+Heavy-load benchmarks (release build, 3-namespace routed Linux L3 IPv4 topology with `ip_forward=1`, real `microsocks` SOCKS5 proxy and `wireguard-go` + `iperf3` VPN):
+
+| Workload | Outer Profile | Peak Throughput | Stress / Reliability |
+|---|---|---:|---|
+| **SOCKS5 (`microsocks`, TCP)** | UDP plaintext (64 parallel streams, 1 GiB) | **902 Mbps Down / 941 Mbps Up** | 100% SHA-256 OK, **0 drops**, 6,375 conn/s (`1000/1000`) |
+| **SOCKS5 (`microsocks`, TCP)** | QUIC + `aes-128-gcm` (64 parallel streams, 512 MiB) | **519 Mbps Down / 616 Mbps Up** | 100% SHA-256 OK, **0 drops**, 6,132 conn/s (`1000/1000`) |
+| **SOCKS5 (`microsocks`, TCP)** | TLS 1.3 + `chacha20-poly1305` (16 streams) | **341 Mbps Down / 404 Mbps Up** | 100% SHA-256 OK, **0 drops**, 4,972 conn/s (`300/300`) |
+| **WireGuard VPN (`iperf3`, UDP)** | UDP outer, MTU 1280 (`encryption=off`) | **836.8 Mbps bidir** (706 Mbps 8-stream) | 0% ping loss (1.30 ms RTT), **0 drops** (2.11M pkts) |
+| **WireGuard VPN (`iperf3`, UDP)** | QUIC outer, MTU 1280 (`encryption=off`) | **815.3 Mbps bidir** (716 Mbps 1-stream) | 0% ping loss (1.15 ms RTT), **0 drops** (2.11M pkts) |
+| **WireGuard VPN (`iperf3`, UDP)** | GRE outer, MTU 1420 > `frag=1400` *(fragmented)* | **781.4 Mbps bidir** (713 Mbps 1-stream) | 0% ping loss, **3.29M IPv4 fragments**, **0 drops** |
+
+See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for the complete testbed topology, baseline comparisons, metrics snapshots, and MTU/encryption tuning recommendations.
 
 ---
 
