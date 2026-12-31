@@ -1,26 +1,69 @@
-//! Client mode — level-triggered epoll loop, dual-NIC incoming/outgoing support,
-//! `recvmmsg` batching, and zero-allocation multi-peer forwarding.
+//! Client mode — level-triggered epoll loop, dual-NIC incoming/outgoing wire
+//! support, local UDP/TCP/both port-forward listeners (`forwards`), L3-routable
+//! outer packet encapsulation, and hot-reloadable forwarder reconciliation.
 
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::io::AsRawFd;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
 
-use libc::EPOLLIN;
+use libc::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 
 use crate::{
-    config::{ipv4_be_to_bytes, Config, Peer, HID_LEN},
+    config::{ipv4_be_to_bytes, ipv4_be_to_host, Config, HID_LEN},
+    crypto::CipherSuite,
     epoll::Epoll,
     error::{Error, Result},
     metrics,
-    packet::{ETH_HLEN, HID_HLEN, MAX_PACKET},
     pool::DEFAULT_BUF_SIZE,
     raw_socket::{RawSocket, RxBatch, MAX_BATCH},
     rcu::RcuCell,
+    rng::random_u32,
+    tunnel::{
+        bind_tcp_listener_nonblocking, bind_udp_nonblocking, decode_wire_frame, decrypt_if_needed,
+        make_tcp_stream_nonblocking, resolve_iface_index, send_tunnel_packet, DecodeOutcome,
+        DecryptResult, FragReassembler, MsgType, PeerTxState, TcpStreamState, TunnelHeader,
+        WireScratch, DIR_C2S, DIR_S2C, MAX_TCP_CHUNK, MAX_UDP_PAYLOAD, TCP_MAX_RETRIES,
+        TCP_RETRANSMIT_INTERVAL, UDP_SESSION_TIMEOUT,
+    },
 };
 
-const EPOLL_EVENTS: usize = 64;
+const EPOLL_EVENTS: usize = 128;
 const MAX_BATCHES_PER_POLL: usize = 2;
+const EPOLL_TIMEOUT_MS: i32 = 50;
+const MAX_UDP_SESSIONS: usize = 4096;
+const MAX_TCP_SESSIONS: usize = 2048;
+const MAX_PENDING_KEX_QUEUE: usize = 32;
+
+const TOK_RAW_RX: u64 = 1;
+const TOK_UDP_BIND: u64 = 2;
+const TOK_TCP_LISTENER: u64 = 3;
+const TOK_TCP_SESSION: u64 = 4;
+
+#[inline]
+fn encode_token(kind: u64, id: u64) -> u64 {
+    (kind << 60) | (id & ((1u64 << 60) - 1))
+}
+
+#[inline]
+fn decode_token(token: u64) -> (u64, u64) {
+    (token >> 60, token & ((1u64 << 60) - 1))
+}
+
+#[inline]
+fn encode_raw_id(iface_idx: usize, is_wire: bool) -> u64 {
+    ((iface_idx as u64) << 1) | u64::from(is_wire)
+}
+
+#[inline]
+fn decode_raw_id(id: u64) -> (usize, bool) {
+    ((id >> 1) as usize, (id & 1) != 0)
+}
 
 struct IfaceSockets {
     incoming: RawSocket,
@@ -29,73 +72,462 @@ struct IfaceSockets {
 }
 
 impl IfaceSockets {
-    fn rx_local(&self) -> &RawSocket {
-        &self.incoming
-    }
-
     fn tx_wire(&self) -> &RawSocket {
         self.outgoing.as_ref().unwrap_or(&self.incoming)
     }
 }
 
-#[inline]
-fn resolve_iface_index(peer_iface_idx: i32, iface_count: usize) -> Option<usize> {
-    if iface_count == 0 {
-        return None;
-    }
-    if peer_iface_idx >= 0 && (peer_iface_idx as usize) < iface_count {
-        Some(peer_iface_idx as usize)
-    } else {
-        Some(0)
-    }
-}
-
-/// Encode `(iface_idx, is_dedicated_wire)` into `epoll_event.u64`.
-#[inline]
-fn encode_token(iface_idx: usize, is_wire: bool) -> u64 {
-    ((iface_idx as u64) << 1) | u64::from(is_wire)
-}
-
-#[inline]
-fn decode_token(token: u64) -> (usize, bool) {
-    ((token >> 1) as usize, (token & 1) != 0)
-}
-
-/// Serialize an encapsulated client-to-peer frame into `out`.
-/// Returns total frame length on success, or `None` if `out` is too small.
-fn build_peer_frame_into(
-    out: &mut [u8],
-    frame: &[u8],
-    hid_bytes: &[u8],
-    our_mac: &[u8; 6],
-    gw_mac: &[u8; 6],
-    redirect_ip_be: u32,
+struct UdpBind {
+    bind_addr: SocketAddrV4,
+    hid: [u8; HID_LEN],
+    redirect_ip: [u8; 4],
     redirect_port: u16,
-) -> Option<usize> {
-    if hid_bytes.len() != HID_LEN {
-        return None;
-    }
-    let payload_len = frame.len().saturating_sub(ETH_HLEN);
-    let total = ETH_HLEN + HID_HLEN + payload_len;
-    if total > out.len() {
-        return None;
+    socket: UdpSocket,
+}
+
+struct TcpBind {
+    bind_addr: SocketAddrV4,
+    hid: [u8; HID_LEN],
+    redirect_ip: [u8; 4],
+    redirect_port: u16,
+    listener: TcpListener,
+}
+
+struct ClientUdpSession {
+    bind_tok: u64,
+    client_addr: SocketAddr,
+    hid: [u8; HID_LEN],
+    last_activity: Instant,
+}
+
+struct ClientTcpSession {
+    session_id: u32,
+    hid: [u8; HID_LEN],
+    redirect_ip: [u8; 4],
+    redirect_port: u16,
+    stream: TcpStream,
+    state: TcpStreamState,
+    last_epoll_events: u32,
+}
+
+struct ClientState {
+    next_bind_tok: u64,
+    next_session_id: u32,
+    udp_binds: HashMap<u64, UdpBind>,
+    tcp_listeners: HashMap<u64, TcpBind>,
+    udp_addr_to_sid: HashMap<(u64, SocketAddr), u32>,
+    udp_by_sid: HashMap<u32, ClientUdpSession>,
+    tcp_by_sid: HashMap<u32, ClientTcpSession>,
+    peer_tx: HashMap<[u8; HID_LEN], PeerTxState>,
+    pending_kex_tx: HashMap<[u8; HID_LEN], VecDeque<PendingTx>>,
+    reassembler: FragReassembler,
+    scratch: WireScratch,
+}
+
+impl ClientState {
+    fn new() -> Self {
+        Self {
+            next_bind_tok: 1,
+            next_session_id: random_u32().max(1),
+            udp_binds: HashMap::new(),
+            tcp_listeners: HashMap::new(),
+            udp_addr_to_sid: HashMap::new(),
+            udp_by_sid: HashMap::new(),
+            tcp_by_sid: HashMap::new(),
+            peer_tx: HashMap::new(),
+            pending_kex_tx: HashMap::new(),
+            reassembler: FragReassembler::new(),
+            scratch: WireScratch::new(),
+        }
     }
 
-    out[..6].copy_from_slice(gw_mac);
-    out[6..12].copy_from_slice(our_mac);
-    if frame.len() >= ETH_HLEN {
-        out[12..14].copy_from_slice(&frame[12..14]);
-    } else {
-        out[12..14].copy_from_slice(&[0x08, 0x00]);
+    fn alloc_bind_tok(&mut self) -> u64 {
+        let id = self.next_bind_tok;
+        self.next_bind_tok = self.next_bind_tok.wrapping_add(1).max(1);
+        id
     }
-    out[ETH_HLEN..ETH_HLEN + HID_LEN].copy_from_slice(hid_bytes);
-    out[ETH_HLEN + HID_LEN..ETH_HLEN + HID_LEN + 4]
-        .copy_from_slice(&ipv4_be_to_bytes(redirect_ip_be));
-    out[ETH_HLEN + HID_LEN + 4..ETH_HLEN + HID_HLEN].copy_from_slice(&redirect_port.to_be_bytes());
-    if frame.len() > ETH_HLEN {
-        out[ETH_HLEN + HID_HLEN..total].copy_from_slice(&frame[ETH_HLEN..]);
+
+    fn alloc_session_id(&mut self) -> u32 {
+        loop {
+            let sid = self.next_session_id;
+            self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+            if sid != 0
+                && !self.udp_by_sid.contains_key(&sid)
+                && !self.tcp_by_sid.contains_key(&sid)
+            {
+                return sid;
+            }
+        }
     }
-    Some(total)
+
+    fn initiate_peer_handshake(
+        &mut self,
+        hid: &[u8; HID_LEN],
+        sockets: &[IfaceSockets],
+        cfg: &Config,
+        now: Instant,
+    ) {
+        let Some(&peer_idx) = cfg.hid_map.get(hid) else {
+            return;
+        };
+        let Some(peer) = cfg.peers.get(peer_idx) else {
+            return;
+        };
+        let Some(rule) = (peer.policy_index >= 0)
+            .then(|| cfg.policy.get(peer.policy_index as usize))
+            .flatten()
+        else {
+            return;
+        };
+        if !rule.encryption.enabled {
+            return;
+        }
+        let offered = rule.encryption.ciphers.clone();
+        let init_payload = self
+            .peer_tx
+            .entry(*hid)
+            .or_default()
+            .crypto
+            .client_build_key_init(&offered, now);
+        self.send_to_server_raw(
+            hid,
+            [0; 4],
+            0,
+            MsgType::KeyInit,
+            0,
+            0,
+            &init_payload,
+            sockets,
+            cfg,
+        );
+    }
+
+    fn flush_pending_kex(&mut self, hid: &[u8; HID_LEN], sockets: &[IfaceSockets], cfg: &Config) {
+        let Some(mut queue) = self.pending_kex_tx.remove(hid) else {
+            return;
+        };
+        while let Some(tx) = queue.pop_front() {
+            self.send_to_server_raw(
+                &tx.hid,
+                tx.rip,
+                tx.rport,
+                tx.msg_type,
+                tx.sid,
+                tx.seq,
+                &tx.data,
+                sockets,
+                cfg,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_to_server(
+        &mut self,
+        hid: &[u8; HID_LEN],
+        redirect_ip: [u8; 4],
+        redirect_port: u16,
+        msg_type: MsgType,
+        session_id: u32,
+        seq: u32,
+        payload: &[u8],
+        sockets: &[IfaceSockets],
+        cfg: &Config,
+    ) {
+        if !msg_type.is_handshake() {
+            let needs_enc = cfg
+                .hid_map
+                .get(hid)
+                .and_then(|&idx| cfg.peers.get(idx))
+                .and_then(|p| {
+                    (p.policy_index >= 0)
+                        .then(|| cfg.policy.get(p.policy_index as usize))
+                        .flatten()
+                })
+                .is_some_and(|r| r.encryption.enabled);
+
+            if needs_enc {
+                let has_key = self
+                    .peer_tx
+                    .get(hid)
+                    .is_some_and(|tx| tx.crypto.has_active_key());
+                if !has_key {
+                    let q = self.pending_kex_tx.entry(*hid).or_default();
+                    if q.len() >= MAX_PENDING_KEX_QUEUE {
+                        q.pop_front();
+                    }
+                    q.push_back(PendingTx {
+                        hid: *hid,
+                        rip: redirect_ip,
+                        rport: redirect_port,
+                        msg_type,
+                        sid: session_id,
+                        seq,
+                        data: payload.to_vec(),
+                    });
+                    let now = Instant::now();
+                    let should_send_init = match self.peer_tx.get(hid) {
+                        None => true,
+                        Some(tx) => {
+                            !tx.crypto.has_pending_handshake()
+                                || tx.crypto.should_retry_handshake(now)
+                        }
+                    };
+                    if should_send_init {
+                        self.initiate_peer_handshake(hid, sockets, cfg, now);
+                    }
+                    return;
+                }
+            }
+        }
+
+        self.send_to_server_raw(
+            hid,
+            redirect_ip,
+            redirect_port,
+            msg_type,
+            session_id,
+            seq,
+            payload,
+            sockets,
+            cfg,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_to_server_raw(
+        &mut self,
+        hid: &[u8; HID_LEN],
+        redirect_ip: [u8; 4],
+        redirect_port: u16,
+        msg_type: MsgType,
+        session_id: u32,
+        seq: u32,
+        payload: &[u8],
+        sockets: &[IfaceSockets],
+        cfg: &Config,
+    ) {
+        let Some(&peer_idx) = cfg.hid_map.get(hid) else {
+            return;
+        };
+        let Some(peer) = cfg.peers.get(peer_idx) else {
+            return;
+        };
+        let iface_count = sockets.len().min(cfg.interfaces.len());
+        let Some(iface_idx) = resolve_iface_index(peer.interface_index, iface_count) else {
+            metrics::global().drop_send.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let policy = if peer.policy_index >= 0 {
+            cfg.policy.get(peer.policy_index as usize)
+        } else {
+            None
+        };
+        let hdr = TunnelHeader {
+            hid: *hid,
+            redirect_ip,
+            redirect_port,
+            direction: DIR_C2S,
+            msg_type,
+            crypto_suite: CipherSuite::None,
+            session_id,
+            seq,
+            payload_len: payload.len() as u16,
+        };
+        let tx = self.peer_tx.entry(*hid).or_default();
+        send_tunnel_packet(
+            sockets[iface_idx].tx_wire(),
+            &cfg.interfaces[iface_idx],
+            peer,
+            policy,
+            &hdr,
+            payload,
+            tx,
+            &mut self.scratch,
+        );
+    }
+
+    fn remove_udp_session(&mut self, sid: u32) {
+        if let Some(sess) = self.udp_by_sid.remove(&sid) {
+            self.udp_addr_to_sid
+                .remove(&(sess.bind_tok, sess.client_addr));
+        }
+    }
+
+    fn remove_tcp_session(&mut self, sid: u32, epoll: &Epoll) {
+        if let Some(sess) = self.tcp_by_sid.remove(&sid) {
+            let _ = epoll.del(sess.stream.as_raw_fd());
+        }
+    }
+
+    fn sync_tcp_epoll(sess: &mut ClientTcpSession, epoll: &Epoll) {
+        let desired = sess.state.desired_epoll_events(true);
+        if desired != sess.last_epoll_events
+            && epoll
+                .modify(
+                    sess.stream.as_raw_fd(),
+                    desired,
+                    encode_token(TOK_TCP_SESSION, sess.session_id as u64),
+                )
+                .is_ok()
+        {
+            sess.last_epoll_events = desired;
+        }
+    }
+
+    /// Synchronize local UDP/TCP bind listeners with `cfg.peers[*].forwards`.
+    fn reconcile_forwards(&mut self, cfg: &Config, epoll: &Epoll, strict: bool) -> Result<()> {
+        let mut desired_udp: HashMap<SocketAddrV4, ([u8; HID_LEN], [u8; 4], u16)> = HashMap::new();
+        let mut desired_tcp: HashMap<SocketAddrV4, ([u8; HID_LEN], [u8; 4], u16)> = HashMap::new();
+
+        for peer in &cfg.peers {
+            let Ok(hid) = <[u8; HID_LEN]>::try_from(peer.hid.as_bytes()) else {
+                continue;
+            };
+            for fwd in &peer.forwards {
+                let bind_addr = SocketAddrV4::new(
+                    Ipv4Addr::from(ipv4_be_to_host(fwd.bind.addr_be)),
+                    fwd.bind.port,
+                );
+                let redirect_ip = ipv4_be_to_bytes(fwd.redirect.addr_be);
+                let redirect_port = fwd.redirect.port;
+                if fwd.protocol.allows_udp() {
+                    desired_udp.insert(bind_addr, (hid, redirect_ip, redirect_port));
+                }
+                if fwd.protocol.allows_tcp() {
+                    desired_tcp.insert(bind_addr, (hid, redirect_ip, redirect_port));
+                }
+            }
+        }
+
+        // 1. Update or remove existing UDP binds
+        let mut remove_udp_toks = Vec::new();
+        let mut kept_udp_addrs = HashMap::new();
+        for (&tok, bind) in self.udp_binds.iter_mut() {
+            if let Some(&(hid, rip, rport)) = desired_udp.get(&bind.bind_addr) {
+                bind.hid = hid;
+                bind.redirect_ip = rip;
+                bind.redirect_port = rport;
+                kept_udp_addrs.insert(bind.bind_addr, tok);
+            } else {
+                remove_udp_toks.push(tok);
+            }
+        }
+        for tok in remove_udp_toks {
+            if let Some(old) = self.udp_binds.remove(&tok) {
+                let _ = epoll.del(old.socket.as_raw_fd());
+                log_info!("client: closed UDP forward bind {}", old.bind_addr);
+            }
+        }
+        for (bind_addr, (hid, rip, rport)) in desired_udp {
+            if kept_udp_addrs.contains_key(&bind_addr) {
+                continue;
+            }
+            match bind_udp_nonblocking(bind_addr) {
+                Ok(sock) => {
+                    let tok = self.alloc_bind_tok();
+                    if let Err(e) = epoll.add(
+                        sock.as_raw_fd(),
+                        EPOLLIN as u32,
+                        encode_token(TOK_UDP_BIND, tok),
+                    ) {
+                        if strict {
+                            return Err(e);
+                        }
+                        log_warn!("client: epoll add udp bind {} failed: {}", bind_addr, e);
+                        continue;
+                    }
+                    log_info!(
+                        "client: UDP forward {} -> {}:{}",
+                        bind_addr,
+                        Ipv4Addr::from(rip),
+                        rport
+                    );
+                    self.udp_binds.insert(
+                        tok,
+                        UdpBind {
+                            bind_addr,
+                            hid,
+                            redirect_ip: rip,
+                            redirect_port: rport,
+                            socket: sock,
+                        },
+                    );
+                }
+                Err(e) => {
+                    if strict {
+                        return Err(e);
+                    }
+                    log_warn!("client: hot-reload udp bind {} failed: {}", bind_addr, e);
+                }
+            }
+        }
+
+        // 2. Update or remove existing TCP listeners
+        let mut remove_tcp_toks = Vec::new();
+        let mut kept_tcp_addrs = HashMap::new();
+        for (&tok, bind) in self.tcp_listeners.iter_mut() {
+            if let Some(&(hid, rip, rport)) = desired_tcp.get(&bind.bind_addr) {
+                bind.hid = hid;
+                bind.redirect_ip = rip;
+                bind.redirect_port = rport;
+                kept_tcp_addrs.insert(bind.bind_addr, tok);
+            } else {
+                remove_tcp_toks.push(tok);
+            }
+        }
+        for tok in remove_tcp_toks {
+            if let Some(old) = self.tcp_listeners.remove(&tok) {
+                let _ = epoll.del(old.listener.as_raw_fd());
+                log_info!("client: closed TCP forward bind {}", old.bind_addr);
+            }
+        }
+        for (bind_addr, (hid, rip, rport)) in desired_tcp {
+            if kept_tcp_addrs.contains_key(&bind_addr) {
+                continue;
+            }
+            match bind_tcp_listener_nonblocking(bind_addr) {
+                Ok(listener) => {
+                    let tok = self.alloc_bind_tok();
+                    if let Err(e) = epoll.add(
+                        listener.as_raw_fd(),
+                        EPOLLIN as u32,
+                        encode_token(TOK_TCP_LISTENER, tok),
+                    ) {
+                        if strict {
+                            return Err(e);
+                        }
+                        log_warn!("client: epoll add tcp bind {} failed: {}", bind_addr, e);
+                        continue;
+                    }
+                    log_info!(
+                        "client: TCP forward {} -> {}:{}",
+                        bind_addr,
+                        Ipv4Addr::from(rip),
+                        rport
+                    );
+                    self.tcp_listeners.insert(
+                        tok,
+                        TcpBind {
+                            bind_addr,
+                            hid,
+                            redirect_ip: rip,
+                            redirect_port: rport,
+                            listener,
+                        },
+                    );
+                }
+                Err(e) => {
+                    if strict {
+                        return Err(e);
+                    }
+                    log_warn!("client: hot-reload tcp bind {} failed: {}", bind_addr, e);
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()> {
@@ -127,25 +559,41 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
 
     let epoll = Epoll::new()?;
     for (idx, pair) in sockets.iter().enumerate() {
-        epoll.add(pair.incoming.fd(), EPOLLIN as u32, encode_token(idx, false))?;
+        epoll.add(
+            pair.incoming.fd(),
+            EPOLLIN as u32,
+            encode_token(TOK_RAW_RX, encode_raw_id(idx, false)),
+        )?;
         if let Some(ref wire) = pair.outgoing {
-            epoll.add(wire.fd(), EPOLLIN as u32, encode_token(idx, true))?;
+            epoll.add(
+                wire.fd(),
+                EPOLLIN as u32,
+                encode_token(TOK_RAW_RX, encode_raw_id(idx, true)),
+            )?;
         }
     }
 
+    let mut state = ClientState::new();
+    state.reconcile_forwards(&cfg, &epoll, true)?;
+    pump_crypto_handshakes(&sockets, &cfg, &mut state, Instant::now());
+
     log_info!(
-        "client: started on {} interface(s), {} peer(s)",
+        "client: started on {} interface(s), {} peer(s), {} udp bind(s), {} tcp listener(s)",
         sockets.len(),
-        cfg.peers.len()
+        cfg.peers.len(),
+        state.udp_binds.len(),
+        state.tcp_listeners.len()
     );
 
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; EPOLL_EVENTS];
     let mut rx_batch = RxBatch::new(MAX_BATCH, DEFAULT_BUF_SIZE as usize);
-    let mut tx_buf = vec![0u8; MAX_PACKET];
+    let mut local_buf = vec![0u8; MAX_UDP_PAYLOAD];
     let mut last_epoch = crate::rcu::current_epoch();
+    let mut last_retransmit = Instant::now();
+    let mut last_gc = Instant::now();
 
     while running.load(Ordering::Acquire) {
-        let n = match epoll.wait(&mut events, 500) {
+        let n = match epoll.wait(&mut events, EPOLL_TIMEOUT_MS) {
             Ok(n) => n,
             Err(e) => {
                 log_error!("client: {}", e);
@@ -153,51 +601,92 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
             }
         };
 
+        let now = Instant::now();
+
         let cur_epoch = crate::rcu::current_epoch();
         if cur_epoch != last_epoch {
             cfg = rcu_cfg.load();
             last_epoch = cur_epoch;
+            let _ = state.reconcile_forwards(&cfg, &epoll, false);
+            pump_crypto_handshakes(&sockets, &cfg, &mut state, now);
         }
 
         for ev in &events[..n] {
-            let (idx, is_wire) = decode_token(ev.u64);
-            let Some(pair) = sockets.get(idx) else {
-                continue;
-            };
-            let rx_sock = if is_wire {
-                match pair.outgoing.as_ref() {
-                    Some(w) => w,
-                    None => continue,
-                }
-            } else {
-                &pair.incoming
-            };
-
-            for _ in 0..MAX_BATCHES_PER_POLL {
-                match rx_sock.recv_into(&mut rx_batch) {
-                    Ok(0) => break,
-                    Ok(rcvd) => {
-                        for i in 0..rcvd {
-                            let frame = rx_batch.frame_mut(i);
-                            if frame.is_empty() {
-                                continue;
+            let (kind, id) = decode_token(ev.u64);
+            match kind {
+                TOK_RAW_RX => {
+                    let (idx, is_wire) = decode_raw_id(id);
+                    let Some(pair) = sockets.get(idx) else {
+                        continue;
+                    };
+                    let rx_sock = if is_wire {
+                        match pair.outgoing.as_ref() {
+                            Some(w) => w,
+                            None => continue,
+                        }
+                    } else {
+                        &pair.incoming
+                    };
+                    for _ in 0..MAX_BATCHES_PER_POLL {
+                        match rx_sock.recv_into(&mut rx_batch) {
+                            Ok(0) => break,
+                            Ok(rcvd) => {
+                                for i in 0..rcvd {
+                                    let frame = rx_batch.frame_mut(i);
+                                    if frame.is_empty() {
+                                        continue;
+                                    }
+                                    metrics::global()
+                                        .pkts_in_wire
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    metrics::global().pkts_in.fetch_add(1, Ordering::Relaxed);
+                                    metrics::global()
+                                        .bytes_in
+                                        .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                                    handle_wire_frame(
+                                        frame, &sockets, &cfg, &epoll, &mut state, now,
+                                    );
+                                }
                             }
-                            metrics::global()
-                                .pkts_in_wire
-                                .fetch_add(1, Ordering::Relaxed);
-                            metrics::global()
-                                .bytes_in
-                                .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                            process_rx_frame(frame, is_wire, &sockets, &cfg, &mut tx_buf);
+                            Err(Error::WouldBlock) => break,
+                            Err(e) => {
+                                log_error!("client: recv: {}", e);
+                                break;
+                            }
                         }
                     }
-                    Err(Error::WouldBlock) => break,
-                    Err(e) => {
-                        log_error!("client: recv: {}", e);
-                        break;
-                    }
                 }
+                TOK_UDP_BIND => {
+                    handle_local_udp_rx(id, &sockets, &cfg, &mut state, &mut local_buf, now);
+                }
+                TOK_TCP_LISTENER => {
+                    handle_local_tcp_accept(id, &sockets, &cfg, &epoll, &mut state, now);
+                }
+                TOK_TCP_SESSION => {
+                    handle_local_tcp_event(
+                        id as u32,
+                        ev.events,
+                        &sockets,
+                        &cfg,
+                        &epoll,
+                        &mut state,
+                        &mut local_buf,
+                        now,
+                    );
+                }
+                _ => {}
             }
+        }
+
+        if now.saturating_duration_since(last_retransmit) >= Duration::from_millis(100) {
+            last_retransmit = now;
+            pump_crypto_handshakes(&sockets, &cfg, &mut state, now);
+            pump_tcp_retransmits(&sockets, &cfg, &epoll, &mut state, now);
+        }
+
+        if now.saturating_duration_since(last_gc) >= Duration::from_secs(1) {
+            last_gc = now;
+            gc_idle_sessions(&sockets, &cfg, &epoll, &mut state, now);
         }
     }
 
@@ -205,143 +694,781 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
     Ok(())
 }
 
-fn process_rx_frame(
-    frame: &[u8],
-    from_dedicated_wire: bool,
+fn handle_local_udp_rx(
+    bind_tok: u64,
     sockets: &[IfaceSockets],
     cfg: &Config,
-    tx_buf: &mut [u8],
+    state: &mut ClientState,
+    local_buf: &mut [u8],
+    now: Instant,
 ) {
-    if frame.len() < ETH_HLEN || cfg.interfaces.is_empty() || sockets.is_empty() {
+    for _ in 0..32 {
+        let (n, src_addr, hid, rip, rport) = {
+            let Some(bind) = state.udp_binds.get(&bind_tok) else {
+                return;
+            };
+            match bind.socket.recv_from(local_buf) {
+                Ok((n, addr)) => (n, addr, bind.hid, bind.redirect_ip, bind.redirect_port),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    log_debug!("client: udp bind recv_from error: {}", e);
+                    break;
+                }
+            }
+        };
+
+        metrics::global()
+            .pkts_in_local
+            .fetch_add(1, Ordering::Relaxed);
+        metrics::global().pkts_in.fetch_add(1, Ordering::Relaxed);
+
+        let key = (bind_tok, src_addr);
+        let sid = if let Some(&existing) = state.udp_addr_to_sid.get(&key) {
+            if let Some(sess) = state.udp_by_sid.get_mut(&existing) {
+                sess.last_activity = now;
+                sess.hid = hid;
+            }
+            existing
+        } else {
+            if state.udp_by_sid.len() >= MAX_UDP_SESSIONS {
+                if let Some(oldest_sid) = state
+                    .udp_by_sid
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_activity)
+                    .map(|(&k, _)| k)
+                {
+                    state.remove_udp_session(oldest_sid);
+                }
+            }
+            let sid = state.alloc_session_id();
+            state.udp_addr_to_sid.insert(key, sid);
+            state.udp_by_sid.insert(
+                sid,
+                ClientUdpSession {
+                    bind_tok,
+                    client_addr: src_addr,
+                    hid,
+                    last_activity: now,
+                },
+            );
+            sid
+        };
+
+        state.send_to_server(
+            &hid,
+            rip,
+            rport,
+            MsgType::UdpData,
+            sid,
+            0,
+            &local_buf[..n],
+            sockets,
+            cfg,
+        );
+    }
+}
+
+fn handle_local_tcp_accept(
+    bind_tok: u64,
+    sockets: &[IfaceSockets],
+    cfg: &Config,
+    epoll: &Epoll,
+    state: &mut ClientState,
+    now: Instant,
+) {
+    for _ in 0..32 {
+        let (stream, hid, rip, rport) = {
+            let Some(bind) = state.tcp_listeners.get(&bind_tok) else {
+                return;
+            };
+            match bind.listener.accept() {
+                Ok((stream, _peer)) => (stream, bind.hid, bind.redirect_ip, bind.redirect_port),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    log_debug!("client: tcp accept error: {}", e);
+                    break;
+                }
+            }
+        };
+
+        if state.tcp_by_sid.len() >= MAX_TCP_SESSIONS {
+            log_debug!("client: max TCP sessions reached, dropping connection");
+            drop(stream);
+            continue;
+        }
+
+        make_tcp_stream_nonblocking(&stream);
+        let sid = state.alloc_session_id();
+        let tcp_state = TcpStreamState::new(false, now);
+        let ev_mask = tcp_state.desired_epoll_events(true);
+        if let Err(e) = epoll.add(
+            stream.as_raw_fd(),
+            ev_mask,
+            encode_token(TOK_TCP_SESSION, sid as u64),
+        ) {
+            log_debug!("client: epoll add tcp stream failed: {}", e);
+            drop(stream);
+            continue;
+        }
+
+        state.tcp_by_sid.insert(
+            sid,
+            ClientTcpSession {
+                session_id: sid,
+                hid,
+                redirect_ip: rip,
+                redirect_port: rport,
+                stream,
+                state: tcp_state,
+                last_epoll_events: ev_mask,
+            },
+        );
+
+        state.send_to_server(
+            &hid,
+            rip,
+            rport,
+            MsgType::TcpOpen,
+            sid,
+            0,
+            &[],
+            sockets,
+            cfg,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_local_tcp_event(
+    sid: u32,
+    ev_flags: u32,
+    sockets: &[IfaceSockets],
+    cfg: &Config,
+    epoll: &Epoll,
+    state: &mut ClientState,
+    local_buf: &mut [u8],
+    now: Instant,
+) {
+    let Some((hid, rip, rport)) = state
+        .tcp_by_sid
+        .get(&sid)
+        .map(|s| (s.hid, s.redirect_ip, s.redirect_port))
+    else {
+        return;
+    };
+
+    if (ev_flags & (EPOLLERR as u32)) != 0 {
+        state.remove_tcp_session(sid, epoll);
+        state.send_to_server(
+            &hid,
+            rip,
+            rport,
+            MsgType::TcpClose,
+            sid,
+            0,
+            &[],
+            sockets,
+            cfg,
+        );
         return;
     }
 
-    if frame.len() >= ETH_HLEN + HID_HLEN {
-        let hid_key: [u8; HID_LEN] = frame[ETH_HLEN..ETH_HLEN + HID_LEN]
-            .try_into()
-            .expect("slice length equals HID_LEN");
-        if let Some(&peer_idx) = cfg.hid_map.get(&hid_key) {
-            let inner = &frame[ETH_HLEN + HID_HLEN..];
-            let iface_idx = cfg
-                .peers
-                .get(peer_idx)
-                .and_then(|p| {
-                    resolve_iface_index(p.interface_index, sockets.len().min(cfg.interfaces.len()))
-                })
-                .unwrap_or(0);
-            forward_to_app(inner, iface_idx, sockets, cfg, tx_buf);
+    if (ev_flags & (EPOLLOUT as u32)) != 0 {
+        let mut failed = false;
+        if let Some(sess) = state.tcp_by_sid.get_mut(&sid) {
+            if sess.state.flush_local(&mut sess.stream).is_err() {
+                failed = true;
+            } else {
+                ClientState::sync_tcp_epoll(sess, epoll);
+            }
+        }
+        if failed {
+            state.remove_tcp_session(sid, epoll);
+            state.send_to_server(
+                &hid,
+                rip,
+                rport,
+                MsgType::TcpClose,
+                sid,
+                0,
+                &[],
+                sockets,
+                cfg,
+            );
             return;
         }
     }
 
-    // Do not encapsulate unrelated WAN background frames arriving on a dedicated wire NIC.
-    if from_dedicated_wire {
-        metrics::global()
-            .drop_filter
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    if (ev_flags & ((EPOLLIN | EPOLLRDHUP | EPOLLHUP) as u32)) != 0 {
+        let mut outgoing_chunks: Vec<(MsgType, u32, Vec<u8>)> = Vec::new();
+        let mut failed = false;
 
-    // Fan-out to all server peers using each peer's resolved interface.
-    for peer in &cfg.peers {
-        send_to_peer(frame, peer, sockets, cfg, tx_buf);
-    }
-}
-
-fn forward_to_app(
-    payload: &[u8],
-    iface_idx: usize,
-    sockets: &[IfaceSockets],
-    cfg: &Config,
-    tx_buf: &mut [u8],
-) {
-    let Some(pair) = sockets.get(iface_idx) else {
-        return;
-    };
-    let Some(iface) = cfg.interfaces.get(iface_idx) else {
-        return;
-    };
-    let total = ETH_HLEN + payload.len();
-    if total > tx_buf.len() {
-        metrics::global()
-            .drop_oversize
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    tx_buf[..6].copy_from_slice(&iface.outgoing_mac);
-    tx_buf[6..12].copy_from_slice(&iface.outgoing_gateway_mac);
-    tx_buf[12..14].copy_from_slice(&[0x08, 0x00]);
-    tx_buf[ETH_HLEN..total].copy_from_slice(payload);
-    if pair.rx_local().send(&tx_buf[..total]).is_ok() {
-        metrics::global()
-            .pkts_out_local
-            .fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-fn send_to_peer(
-    frame: &[u8],
-    peer: &Peer,
-    sockets: &[IfaceSockets],
-    cfg: &Config,
-    tx_buf: &mut [u8],
-) {
-    let iface_count = sockets.len().min(cfg.interfaces.len());
-    let Some(iface_idx) = resolve_iface_index(peer.interface_index, iface_count) else {
-        return;
-    };
-    let iface = &cfg.interfaces[iface_idx];
-    let sock = sockets[iface_idx].tx_wire();
-
-    let (redirect_ip_be, redirect_port) = peer
-        .forwards
-        .first()
-        .map(|f| (f.redirect.addr_be, f.redirect.port))
-        .unwrap_or((peer.addr_be, 0));
-
-    let Some(total) = build_peer_frame_into(
-        tx_buf,
-        frame,
-        peer.hid.as_bytes(),
-        &iface.outgoing_mac,
-        &iface.outgoing_gateway_mac,
-        redirect_ip_be,
-        redirect_port,
-    ) else {
-        metrics::global()
-            .drop_oversize
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-
-    match sock.send(&tx_buf[..total]) {
-        Ok(n) => {
-            metrics::global()
-                .pkts_out_wire
-                .fetch_add(1, Ordering::Relaxed);
-            metrics::global()
-                .bytes_out
-                .fetch_add(n as u64, Ordering::Relaxed);
-        }
-        Err(e) => {
-            if let Some(errno) = e.raw_os_error() {
-                metrics::global().account_send_errno(errno);
-            } else {
-                metrics::global().drop_send.fetch_add(1, Ordering::Relaxed);
+        if let Some(sess) = state.tcp_by_sid.get_mut(&sid) {
+            for _ in 0..16 {
+                if !sess.state.can_send_more() {
+                    break;
+                }
+                let read_cap = local_buf.len().min(MAX_TCP_CHUNK);
+                match sess.stream.read(&mut local_buf[..read_cap]) {
+                    Ok(0) => {
+                        if let Some(fin_seq) = sess.state.push_outbound_fin(now) {
+                            outgoing_chunks.push((MsgType::TcpFin, fin_seq, Vec::new()));
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        metrics::global()
+                            .pkts_in_local
+                            .fetch_add(1, Ordering::Relaxed);
+                        metrics::global().pkts_in.fetch_add(1, Ordering::Relaxed);
+                        let chunk = local_buf[..n].to_vec();
+                        let seq = sess.state.push_outbound_chunk(chunk.clone(), now);
+                        outgoing_chunks.push((MsgType::TcpData, seq, chunk));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
             }
-            log_debug!(
-                "client: send_to_peer {}...: {}",
-                &peer.hid[..peer.hid.len().min(4)],
-                e
-            );
+            if !failed {
+                ClientState::sync_tcp_epoll(sess, epoll);
+            }
         }
+
+        if failed {
+            state.remove_tcp_session(sid, epoll);
+            state.send_to_server(
+                &hid,
+                rip,
+                rport,
+                MsgType::TcpClose,
+                sid,
+                0,
+                &[],
+                sockets,
+                cfg,
+            );
+            return;
+        }
+
+        for (msg_type, seq, data) in outgoing_chunks {
+            state.send_to_server(&hid, rip, rport, msg_type, sid, seq, &data, sockets, cfg);
+        }
+    }
+
+    if state
+        .tcp_by_sid
+        .get(&sid)
+        .map(|s| s.state.is_fully_closed())
+        .unwrap_or(false)
+    {
+        state.remove_tcp_session(sid, epoll);
+    }
+}
+
+fn handle_wire_frame(
+    frame: &[u8],
+    sockets: &[IfaceSockets],
+    cfg: &Config,
+    epoll: &Epoll,
+    state: &mut ClientState,
+    now: Instant,
+) {
+    let outcome = decode_wire_frame(
+        frame,
+        DIR_S2C,
+        cfg,
+        &mut state.reassembler,
+        &mut state.scratch.reassembled,
+        now,
+    );
+
+    let (peer_idx, hdr, wire_payload) = match outcome {
+        DecodeOutcome::Matched {
+            peer_idx,
+            header,
+            payload,
+        } => (peer_idx, header, payload.to_vec()),
+        DecodeOutcome::Ignored => return,
+        DecodeOutcome::DroppedFilter => {
+            metrics::global()
+                .drop_filter
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        DecodeOutcome::DroppedParse => {
+            metrics::global().drop_parse.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+
+    let policy = cfg.peers.get(peer_idx).and_then(|p| {
+        if p.policy_index >= 0 {
+            cfg.policy.get(p.policy_index as usize)
+        } else {
+            None
+        }
+    });
+
+    let payload_owned = {
+        let tx = state.peer_tx.entry(hdr.hid).or_default();
+        match decrypt_if_needed(policy, &hdr, &wire_payload, tx, now) {
+            DecryptResult::Plaintext => wire_payload,
+            DecryptResult::Decrypted(pt) => pt,
+            DecryptResult::Handshake => {
+                match hdr.msg_type {
+                    MsgType::KeyResp => {
+                        if let Some(chosen) =
+                            tx.crypto
+                                .client_handle_key_resp(&hdr.hid, &wire_payload, now)
+                        {
+                            log_info!(
+                                "client: negotiated cipher={} for peer {}...",
+                                chosen.as_str(),
+                                String::from_utf8_lossy(&hdr.hid[..4])
+                            );
+                            state.flush_pending_kex(&hdr.hid, sockets, cfg);
+                        }
+                    }
+                    MsgType::KeyReset => {
+                        log_info!(
+                            "client: key reset requested by peer {}..., renegotiating",
+                            String::from_utf8_lossy(&hdr.hid[..4])
+                        );
+                        tx.crypto.clear_active();
+                        state.initiate_peer_handshake(&hdr.hid, sockets, cfg, now);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            DecryptResult::DropFilter | DecryptResult::KeyMismatch => {
+                metrics::global()
+                    .drop_filter
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    };
+
+    match hdr.msg_type {
+        MsgType::UdpData => {
+            let Some((bind_tok, client_addr)) =
+                state.udp_by_sid.get_mut(&hdr.session_id).and_then(|sess| {
+                    if sess.hid != hdr.hid {
+                        return None;
+                    }
+                    sess.last_activity = now;
+                    Some((sess.bind_tok, sess.client_addr))
+                })
+            else {
+                return;
+            };
+            if let Some(bind) = state.udp_binds.get(&bind_tok) {
+                match bind.socket.send_to(&payload_owned, client_addr) {
+                    Ok(_) => {
+                        metrics::global()
+                            .pkts_out_local
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        if let Some(errno) = e.raw_os_error() {
+                            metrics::global().account_send_errno(errno);
+                        } else {
+                            metrics::global().drop_send.fetch_add(1, Ordering::Relaxed);
+                        }
+                        log_debug!("client: udp send_to {}: {}", client_addr, e);
+                    }
+                }
+            }
+        }
+        MsgType::TcpOpenAck => {
+            if let Some(sess) = state.tcp_by_sid.get_mut(&hdr.session_id) {
+                if sess.hid == hdr.hid {
+                    sess.state.open_acked = true;
+                    sess.state.last_activity = now;
+                    ClientState::sync_tcp_epoll(sess, epoll);
+                }
+            }
+        }
+        MsgType::TcpData => {
+            let mut ack_to_send = None;
+            let mut failed = false;
+            let mut fully_closed = false;
+            let mut meta = None;
+
+            if let Some(sess) = state.tcp_by_sid.get_mut(&hdr.session_id) {
+                if sess.hid == hdr.hid {
+                    sess.state.open_acked = true;
+                    meta = Some((sess.hid, sess.redirect_ip, sess.redirect_port));
+                    let (should_ack, ack_seq) = sess.state.on_data(hdr.seq, &payload_owned, now);
+                    if should_ack {
+                        ack_to_send = Some(ack_seq);
+                    }
+                    if sess.state.flush_local(&mut sess.stream).is_err() {
+                        failed = true;
+                    } else {
+                        ClientState::sync_tcp_epoll(sess, epoll);
+                        fully_closed = sess.state.is_fully_closed();
+                    }
+                }
+            } else {
+                state.send_to_server(
+                    &hdr.hid,
+                    hdr.redirect_ip,
+                    hdr.redirect_port,
+                    MsgType::TcpClose,
+                    hdr.session_id,
+                    0,
+                    &[],
+                    sockets,
+                    cfg,
+                );
+                return;
+            }
+
+            if failed {
+                state.remove_tcp_session(hdr.session_id, epoll);
+                if let Some((hid, rip, rport)) = meta {
+                    state.send_to_server(
+                        &hid,
+                        rip,
+                        rport,
+                        MsgType::TcpClose,
+                        hdr.session_id,
+                        0,
+                        &[],
+                        sockets,
+                        cfg,
+                    );
+                }
+                return;
+            }
+
+            if let (Some(ack_seq), Some((hid, rip, rport))) = (ack_to_send, meta) {
+                state.send_to_server(
+                    &hid,
+                    rip,
+                    rport,
+                    MsgType::TcpAck,
+                    hdr.session_id,
+                    ack_seq,
+                    &[],
+                    sockets,
+                    cfg,
+                );
+            }
+
+            if fully_closed {
+                state.remove_tcp_session(hdr.session_id, epoll);
+            }
+        }
+        MsgType::TcpAck => {
+            let mut fully_closed = false;
+            if let Some(sess) = state.tcp_by_sid.get_mut(&hdr.session_id) {
+                if sess.hid == hdr.hid {
+                    sess.state.open_acked = true;
+                    sess.state.on_ack(hdr.seq, now);
+                    ClientState::sync_tcp_epoll(sess, epoll);
+                    fully_closed = sess.state.is_fully_closed();
+                }
+            }
+            if fully_closed {
+                state.remove_tcp_session(hdr.session_id, epoll);
+            }
+        }
+        MsgType::TcpFin => {
+            let mut ack_to_send = None;
+            let mut failed = false;
+            let mut fully_closed = false;
+            let mut meta = None;
+
+            if let Some(sess) = state.tcp_by_sid.get_mut(&hdr.session_id) {
+                if sess.hid == hdr.hid {
+                    meta = Some((sess.hid, sess.redirect_ip, sess.redirect_port));
+                    let (should_ack, ack_seq) = sess.state.on_fin(hdr.seq, now);
+                    if should_ack {
+                        ack_to_send = Some(ack_seq);
+                    }
+                    if sess.state.flush_local(&mut sess.stream).is_err() {
+                        failed = true;
+                    } else {
+                        ClientState::sync_tcp_epoll(sess, epoll);
+                        fully_closed = sess.state.is_fully_closed();
+                    }
+                }
+            }
+
+            if failed {
+                state.remove_tcp_session(hdr.session_id, epoll);
+                if let Some((hid, rip, rport)) = meta {
+                    state.send_to_server(
+                        &hid,
+                        rip,
+                        rport,
+                        MsgType::TcpClose,
+                        hdr.session_id,
+                        0,
+                        &[],
+                        sockets,
+                        cfg,
+                    );
+                }
+                return;
+            }
+
+            if let (Some(ack_seq), Some((hid, rip, rport))) = (ack_to_send, meta) {
+                state.send_to_server(
+                    &hid,
+                    rip,
+                    rport,
+                    MsgType::TcpAck,
+                    hdr.session_id,
+                    ack_seq,
+                    &[],
+                    sockets,
+                    cfg,
+                );
+            }
+
+            if fully_closed {
+                state.remove_tcp_session(hdr.session_id, epoll);
+            }
+        }
+        MsgType::TcpClose => {
+            let should_remove = state
+                .tcp_by_sid
+                .get(&hdr.session_id)
+                .map(|s| s.hid == hdr.hid)
+                .unwrap_or(false);
+            if should_remove {
+                state.remove_tcp_session(hdr.session_id, epoll);
+            }
+        }
+        MsgType::TcpOpen | MsgType::KeyInit | MsgType::KeyResp | MsgType::KeyReset => {}
+    }
+}
+
+fn pump_crypto_handshakes(
+    sockets: &[IfaceSockets],
+    cfg: &Config,
+    state: &mut ClientState,
+    now: Instant,
+) {
+    let mut to_initiate: Vec<[u8; HID_LEN]> = Vec::new();
+    for peer in &cfg.peers {
+        if peer.policy_index < 0 {
+            continue;
+        }
+        let Some(rule) = cfg.policy.get(peer.policy_index as usize) else {
+            continue;
+        };
+        if !rule.encryption.enabled {
+            continue;
+        }
+        let Ok(hid) = <[u8; HID_LEN]>::try_from(peer.hid.as_bytes()) else {
+            continue;
+        };
+        let rekey_interval = Duration::from_secs(rule.encryption.rekey_interval_secs);
+        let should_send = match state.peer_tx.get(&hid) {
+            None => true,
+            Some(tx) => {
+                if tx.crypto.has_pending_handshake() {
+                    tx.crypto.should_retry_handshake(now)
+                } else if tx.crypto.has_active_key() {
+                    tx.crypto.needs_rekey(rekey_interval, now)
+                } else {
+                    true
+                }
+            }
+        };
+        if should_send {
+            to_initiate.push(hid);
+        }
+    }
+    for hid in to_initiate {
+        state.initiate_peer_handshake(&hid, sockets, cfg, now);
+    }
+}
+
+struct PendingTx {
+    hid: [u8; HID_LEN],
+    rip: [u8; 4],
+    rport: u16,
+    msg_type: MsgType,
+    sid: u32,
+    seq: u32,
+    data: Vec<u8>,
+}
+
+struct CloseTarget {
+    sid: u32,
+    hid: [u8; HID_LEN],
+    rip: [u8; 4],
+    rport: u16,
+}
+
+fn pump_tcp_retransmits(
+    sockets: &[IfaceSockets],
+    cfg: &Config,
+    epoll: &Epoll,
+    state: &mut ClientState,
+    now: Instant,
+) {
+    let mut to_send: Vec<PendingTx> = Vec::new();
+    let mut to_close: Vec<CloseTarget> = Vec::new();
+
+    for (&sid, sess) in state.tcp_by_sid.iter_mut() {
+        if !sess.state.open_acked {
+            if now.saturating_duration_since(sess.state.open_last_sent) >= TCP_RETRANSMIT_INTERVAL {
+                if sess.state.open_retries >= TCP_MAX_RETRIES {
+                    to_close.push(CloseTarget {
+                        sid,
+                        hid: sess.hid,
+                        rip: sess.redirect_ip,
+                        rport: sess.redirect_port,
+                    });
+                } else {
+                    sess.state.open_retries += 1;
+                    sess.state.open_last_sent = now;
+                    to_send.push(PendingTx {
+                        hid: sess.hid,
+                        rip: sess.redirect_ip,
+                        rport: sess.redirect_port,
+                        msg_type: MsgType::TcpOpen,
+                        sid,
+                        seq: 0,
+                        data: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let mut dead = false;
+        for chunk in sess.state.unacked.iter_mut() {
+            if now.saturating_duration_since(chunk.last_sent) >= TCP_RETRANSMIT_INTERVAL {
+                if chunk.retries >= TCP_MAX_RETRIES {
+                    dead = true;
+                    break;
+                }
+                chunk.retries += 1;
+                chunk.last_sent = now;
+                to_send.push(PendingTx {
+                    hid: sess.hid,
+                    rip: sess.redirect_ip,
+                    rport: sess.redirect_port,
+                    msg_type: chunk.msg_type,
+                    sid,
+                    seq: chunk.seq,
+                    data: chunk.data.clone(),
+                });
+            }
+        }
+        if dead {
+            to_close.push(CloseTarget {
+                sid,
+                hid: sess.hid,
+                rip: sess.redirect_ip,
+                rport: sess.redirect_port,
+            });
+        }
+    }
+
+    for tx in to_send {
+        state.send_to_server(
+            &tx.hid,
+            tx.rip,
+            tx.rport,
+            tx.msg_type,
+            tx.sid,
+            tx.seq,
+            &tx.data,
+            sockets,
+            cfg,
+        );
+    }
+
+    for c in to_close {
+        state.remove_tcp_session(c.sid, epoll);
+        state.send_to_server(
+            &c.hid,
+            c.rip,
+            c.rport,
+            MsgType::TcpClose,
+            c.sid,
+            0,
+            &[],
+            sockets,
+            cfg,
+        );
+    }
+}
+
+fn gc_idle_sessions(
+    sockets: &[IfaceSockets],
+    cfg: &Config,
+    epoll: &Epoll,
+    state: &mut ClientState,
+    now: Instant,
+) {
+    state.reassembler.gc(now);
+
+    let expired_udp: Vec<u32> = state
+        .udp_by_sid
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.last_activity) > UDP_SESSION_TIMEOUT)
+        .map(|(&k, _)| k)
+        .collect();
+    for sid in expired_udp {
+        state.remove_udp_session(sid);
+    }
+
+    let expired_tcp: Vec<(u32, [u8; HID_LEN], [u8; 4], u16)> = state
+        .tcp_by_sid
+        .iter()
+        .filter(|(_, s)| s.state.is_timed_out(now) || s.state.is_fully_closed())
+        .map(|(&k, s)| (k, s.hid, s.redirect_ip, s.redirect_port))
+        .collect();
+    for (sid, hid, rip, rport) in expired_tcp {
+        state.remove_tcp_session(sid, epoll);
+        state.send_to_server(
+            &hid,
+            rip,
+            rport,
+            MsgType::TcpClose,
+            sid,
+            0,
+            &[],
+            sockets,
+            cfg,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::parse_host_port;
+
+    #[test]
+    fn test_client_token_and_raw_id_roundtrip() {
+        for (kind, id) in [
+            (TOK_RAW_RX, encode_raw_id(3, true)),
+            (TOK_UDP_BIND, 42),
+            (TOK_TCP_LISTENER, 99),
+            (TOK_TCP_SESSION, u32::MAX as u64),
+        ] {
+            let tok = encode_token(kind, id);
+            assert_eq!(decode_token(tok), (kind, id));
+        }
+        assert_eq!(decode_raw_id(encode_raw_id(5, false)), (5, false));
+        assert_eq!(decode_raw_id(encode_raw_id(5, true)), (5, true));
+    }
 
     #[test]
     fn test_resolve_iface_index_bounds() {
@@ -349,49 +1476,5 @@ mod tests {
         assert_eq!(resolve_iface_index(-1, 2), Some(0));
         assert_eq!(resolve_iface_index(5, 2), Some(0));
         assert_eq!(resolve_iface_index(0, 0), None);
-    }
-
-    #[test]
-    fn test_build_peer_frame_into_serializes_redirect_ip_and_port_in_wire_order() {
-        let ep = parse_host_port("192.168.1.100:9000", "test").unwrap();
-        let mut inner = vec![0u8; ETH_HLEN + 4];
-        inner[12..14].copy_from_slice(&[0x08, 0x00]);
-        inner[ETH_HLEN..].copy_from_slice(b"PING");
-
-        let mut out = vec![0u8; 256];
-        let our_mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        let gw_mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
-        let n = build_peer_frame_into(
-            &mut out,
-            &inner,
-            b"servernode",
-            &our_mac,
-            &gw_mac,
-            ep.addr_be,
-            ep.port,
-        )
-        .expect("build_peer_frame_into failed");
-
-        assert_eq!(n, ETH_HLEN + HID_HLEN + 4);
-        assert_eq!(&out[0..6], &gw_mac);
-        assert_eq!(&out[6..12], &our_mac);
-        assert_eq!(&out[12..14], &[0x08, 0x00]);
-        assert_eq!(&out[14..24], b"servernode");
-        assert_eq!(&out[24..28], &[192, 168, 1, 100]);
-        assert_eq!(&out[28..30], &9000u16.to_be_bytes());
-        assert_eq!(&out[30..34], b"PING");
-
-        // Undersized buffer returns None cleanly.
-        let mut tiny = [0u8; 10];
-        assert!(build_peer_frame_into(
-            &mut tiny,
-            &inner,
-            b"servernode",
-            &our_mac,
-            &gw_mac,
-            ep.addr_be,
-            ep.port,
-        )
-        .is_none());
     }
 }
