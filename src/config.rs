@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::crypto::CipherSuite;
 use crate::error::{Error, Result};
 pub use crate::packet::HID_HLEN;
 use crate::rng::random_u32;
@@ -48,13 +49,64 @@ pub struct JsonEndpoint {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct JsonProtocolOptions {
+    // Common IPv4 & padding options
+    pub ttl: Option<serde_json::Value>,
+    pub dscp: Option<serde_json::Value>,
+    pub tos: Option<serde_json::Value>,
+    pub df: Option<bool>,
+    pub ip_id: Option<String>,
+    pub pad_min: Option<u16>,
+    pub pad_max: Option<u16>,
+
+    // UDP options
+    pub udp_checksum: Option<bool>,
+
+    // TCP options
     pub flags: Option<String>,
     pub seq: Option<String>,
     pub tcp_seq: Option<String>,
     pub tcp_seq_base: Option<serde_json::Value>,
     pub tcp_ack_base: Option<serde_json::Value>,
+    #[serde(alias = "tcp_window")]
+    pub window: Option<serde_json::Value>,
+    pub tcp_mss: Option<u16>,
+    pub tcp_wscale: Option<u8>,
+    pub tcp_sack: Option<bool>,
+    pub tcp_timestamps: Option<bool>,
+
+    // ICMP options
     pub icmp_type: Option<u8>,
     pub icmp_code: Option<u8>,
+    pub icmp_id: Option<serde_json::Value>,
+    pub icmp_seq: Option<String>,
+
+    // GRE options
+    pub gre_proto: Option<serde_json::Value>,
+    pub gre_key: Option<serde_json::Value>,
+    pub gre_seq: Option<bool>,
+
+    // IPIP options
+    pub inner_src: Option<String>,
+    pub inner_dst: Option<String>,
+    pub inner_ttl: Option<u8>,
+
+    // ESP options
+    pub esp_spi: Option<serde_json::Value>,
+    pub esp_seq: Option<String>,
+
+    // TLS record options
+    pub tls_record_type: Option<u8>,
+    pub tls_version: Option<serde_json::Value>,
+
+    // QUIC short-header options
+    pub quic_dcid: Option<String>,
+    pub quic_dcid_len: Option<u8>,
+    pub quic_spin: Option<bool>,
+
+    // DNS EDNS0 options
+    pub dns_domain: Option<String>,
+    pub dns_qtype: Option<u16>,
+    pub dns_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -62,6 +114,14 @@ pub struct JsonProtocol {
     pub name: Option<String>,
     pub mode: Option<String>,
     pub options: Option<JsonProtocolOptions>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct JsonEncryption {
+    pub enabled: Option<bool>,
+    pub cipher: Option<String>,
+    pub ciphers: Option<Vec<String>>,
+    pub rekey_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -106,19 +166,22 @@ pub struct JsonFirewallRule {
     pub tag: String,
     pub outgoing: Option<JsonFirewallSide>,
     pub incoming: Option<JsonFirewallSide>,
+    pub encryption: Option<JsonEncryption>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct JsonForwarder {
     pub bind: String,
     pub redirect: String,
+    pub protocol: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct JsonPeer {
     pub hid: String,
     pub address: String,
-    pub rule: Option<String>,
+    #[serde(alias = "rule")]
+    pub policy: Option<String>,
     pub interface: Option<String>,
     pub forwards: Option<Vec<JsonForwarder>>,
 }
@@ -226,7 +289,6 @@ impl Default for SourcePool {
     }
 }
 
-#[allow(dead_code)]
 impl SourcePool {
     pub fn next_src_ip(&self) -> u32 {
         if self.subnets.is_empty() || self.total_hosts == 0 {
@@ -273,14 +335,32 @@ impl SourcePool {
         }
     }
 
+    pub fn next_dst_port(&self, default_port: u16) -> u16 {
+        if self.dst_ports.is_empty() {
+            return default_port;
+        }
+        match self.port_strategy {
+            SelectStrategy::RoundRobin => {
+                let idx = self.rr_port_index.fetch_add(1, Ordering::Relaxed) as usize
+                    % self.dst_ports.len();
+                self.dst_ports[idx]
+            }
+            SelectStrategy::Random => self.dst_ports[random_u32() as usize % self.dst_ports.len()],
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn matches(&self, src_ip_be: u32, src_port: u16) -> bool {
+        self.matches_host(ipv4_be_to_host(src_ip_be), src_port)
+    }
+
+    pub fn matches_host(&self, src_ip_host: u32, src_port: u16) -> bool {
         let ip_ok = if self.subnets.is_empty() {
             true
         } else {
-            let h = u32::from_be(src_ip_be);
             self.subnets
                 .iter()
-                .any(|s| h >= s.first_ip && h <= s.last_ip)
+                .any(|s| src_ip_host >= s.first_ip && src_ip_host <= s.last_ip)
         };
         if !ip_ok {
             return false;
@@ -310,31 +390,132 @@ impl Clone for SourcePool {
 }
 
 #[derive(Debug, Clone)]
+pub struct EncryptionConfig {
+    pub enabled: bool,
+    pub ciphers: Vec<CipherSuite>,
+    pub rekey_interval_secs: u64,
+}
+
+impl Default for EncryptionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ciphers: Vec::new(),
+            rekey_interval_secs: 3600,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Protocol {
     pub mode: String,
+
+    // Common IPv4 & padding options
+    pub ttl_min: u8,
+    pub ttl_max: u8,
+    pub dscp_tos: u8,
+    pub dont_fragment: bool,
+    pub ip_id_random: bool,
+    pub pad_min: u16,
+    pub pad_max: u16,
+
+    // UDP options
+    pub udp_checksum: bool,
+
+    // TCP options
     pub flags: String,
     pub tcp_seq_mode: TcpSeqMode,
     pub tcp_seq_base: u32,
     pub tcp_ack_base: u32,
+    pub tcp_win_min: u16,
+    pub tcp_win_max: u16,
+    pub tcp_mss: Option<u16>,
+    pub tcp_wscale: Option<u8>,
+    pub tcp_sack: bool,
+    pub tcp_timestamps: bool,
+
+    // ICMP options
     pub icmp_type: u8,
     pub icmp_code: u8,
+    /// Fixed ICMP identifier, or `None` for random per packet.
+    pub icmp_id: Option<u16>,
+    pub icmp_seq_mode: TcpSeqMode,
+
+    // GRE options
+    pub gre_proto: u16,
+    pub gre_key: Option<u32>,
+    pub gre_seq: bool,
+
+    // IPIP options (host-order IPv4; `None` falls back to outer src/dst)
+    pub inner_src: Option<u32>,
+    pub inner_dst: Option<u32>,
+    pub inner_ttl: u8,
+
+    // ESP options (`None` for random SPI per packet)
+    pub esp_spi: Option<u32>,
+    pub esp_seq_random: bool,
+
+    // TLS record options
+    pub tls_record_type: u8,
+    pub tls_version: u16,
+
+    // QUIC short-header options
+    pub quic_dcid: Option<Vec<u8>>,
+    pub quic_dcid_len: usize,
+    pub quic_spin: bool,
+
+    // DNS EDNS0 options
+    pub dns_domain: String,
+    pub dns_qtype: u16,
+    pub dns_is_response: bool,
 }
 
 impl Default for Protocol {
     fn default() -> Self {
         Self {
             mode: "udp".into(),
+            ttl_min: 64,
+            ttl_max: 64,
+            dscp_tos: 0,
+            dont_fragment: false,
+            ip_id_random: false,
+            pad_min: 0,
+            pad_max: 0,
+            udp_checksum: true,
             flags: String::new(),
             tcp_seq_mode: TcpSeqMode::Fixed,
             tcp_seq_base: 0x1234_5678,
             tcp_ack_base: 0x8765_4321,
+            tcp_win_min: 8192,
+            tcp_win_max: 8192,
+            tcp_mss: None,
+            tcp_wscale: None,
+            tcp_sack: false,
+            tcp_timestamps: false,
             icmp_type: 8,
             icmp_code: 0,
+            icmp_id: Some(1),
+            icmp_seq_mode: TcpSeqMode::Sequential,
+            gre_proto: 0x0800,
+            gre_key: None,
+            gre_seq: false,
+            inner_src: None,
+            inner_dst: None,
+            inner_ttl: 64,
+            esp_spi: Some(0x0102_0304),
+            esp_seq_random: false,
+            tls_record_type: 0x17,
+            tls_version: 0x0303,
+            quic_dcid: None,
+            quic_dcid_len: 8,
+            quic_spin: false,
+            dns_domain: "cdn.example.com".into(),
+            dns_qtype: 16,
+            dns_is_response: false,
         }
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FirewallRule {
     pub tag: String,
@@ -342,19 +523,47 @@ pub struct FirewallRule {
     pub outgoing_proto: Protocol,
     pub incoming_pool: SourcePool,
     pub incoming_proto: Protocol,
+    pub encryption: EncryptionConfig,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForwardProtocol {
+    #[default]
+    Udp,
+    Tcp,
+    Both,
+}
+
+impl ForwardProtocol {
+    pub fn allows_udp(self) -> bool {
+        matches!(self, Self::Udp | Self::Both)
+    }
+
+    pub fn allows_tcp(self) -> bool {
+        matches!(self, Self::Tcp | Self::Both)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub address: String,
     pub port: u16,
     pub addr_be: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forwarder {
     pub bind: Endpoint,
     pub redirect: Endpoint,
+    pub protocol: ForwardProtocol,
 }
 
 #[derive(Debug, Clone)]
@@ -362,9 +571,9 @@ pub struct Peer {
     pub hid: String,
     pub address: String,
     pub addr_be: u32,
-    pub rule_tag: String,
+    pub policy_tag: String,
     pub interface_tag: String,
-    pub rule_index: i32,
+    pub policy_index: i32,
     pub interface_index: i32,
     pub forwards: Vec<Forwarder>,
 }
@@ -378,7 +587,10 @@ pub struct Interface {
     pub fragment_size: u16,
     pub incoming_index: i32,
     pub outgoing_index: i32,
+    pub incoming_mac: [u8; 6],
     pub outgoing_mac: [u8; 6],
+    /// Primary IPv4 address of `outgoing` NIC in host byte order (`0` if unassigned).
+    pub outgoing_ip: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -492,6 +704,13 @@ fn build_config(j: JsonConfig, mode: Mode, path: &Path) -> Result<Config> {
     for jp in j.peers.unwrap_or_default() {
         let idx = peers.len();
         let peer = build_peer(jp, &policy, &interfaces)?;
+        if mode == Mode::Server && !peer.forwards.is_empty() {
+            log_warn!(
+                "config: server peer {}... defines {} forward(s); forwards belong in client config and are ignored on server",
+                &peer.hid[..peer.hid.len().min(4)],
+                peer.forwards.len()
+            );
+        }
         let hid_key: [u8; HID_LEN] = peer
             .hid
             .as_bytes()
@@ -583,7 +802,9 @@ fn build_interface(j: JsonInterface) -> Result<Interface> {
             j.tag, j.outgoing
         ))
     })?;
+    let incoming_mac = detect_iface_mac(&j.incoming).unwrap_or([0u8; 6]);
     let outgoing_mac = detect_iface_mac(&j.outgoing).unwrap_or([0u8; 6]);
+    let outgoing_ip = detect_iface_ipv4(&j.outgoing).unwrap_or(0);
 
     Ok(Interface {
         tag: j.tag,
@@ -593,7 +814,9 @@ fn build_interface(j: JsonInterface) -> Result<Interface> {
         fragment_size,
         incoming_index,
         outgoing_index,
+        incoming_mac,
         outgoing_mac,
+        outgoing_ip,
     })
 }
 
@@ -601,7 +824,7 @@ fn build_policy_rule(j: JsonFirewallRule) -> Result<FirewallRule> {
     let (out_pool, out_proto) = if let Some(out) = j.outgoing {
         (
             build_source_pool(out.source.unwrap_or_default())?,
-            build_protocol(out.protocol),
+            build_protocol(out.protocol, false)?,
         )
     } else {
         (SourcePool::default(), Protocol::default())
@@ -610,11 +833,13 @@ fn build_policy_rule(j: JsonFirewallRule) -> Result<FirewallRule> {
     let (in_pool, in_proto) = if let Some(inc) = j.incoming {
         (
             build_source_pool(inc.source.unwrap_or_default())?,
-            build_protocol(inc.protocol),
+            build_protocol(inc.protocol, true)?,
         )
     } else {
         (SourcePool::default(), Protocol::default())
     };
+
+    let encryption = build_encryption(j.encryption)?;
 
     Ok(FirewallRule {
         tag: j.tag,
@@ -622,6 +847,7 @@ fn build_policy_rule(j: JsonFirewallRule) -> Result<FirewallRule> {
         outgoing_proto: out_proto,
         incoming_pool: in_pool,
         incoming_proto: in_proto,
+        encryption,
     })
 }
 
@@ -768,46 +994,416 @@ fn build_source_pool(j: JsonSourceConfig) -> Result<SourcePool> {
     Ok(pool)
 }
 
-fn build_protocol(j: Option<JsonProtocol>) -> Protocol {
+fn build_encryption(j: Option<JsonEncryption>) -> Result<EncryptionConfig> {
+    let Some(j) = j else {
+        return Ok(EncryptionConfig::default());
+    };
+
+    let mut parsed_ciphers: Vec<CipherSuite> = Vec::new();
+    if let Some(ref list) = j.ciphers {
+        for name in list {
+            let suite = CipherSuite::parse(name).ok_or_else(|| {
+                Error::Config(format!(
+                    "encryption: unknown cipher '{}' (supported: none, chacha20-poly1305, aes-128-gcm, ascon-128a, chacha20)",
+                    name
+                ))
+            })?;
+            if suite != CipherSuite::None && !parsed_ciphers.contains(&suite) {
+                parsed_ciphers.push(suite);
+            }
+        }
+    }
+    if let Some(ref single) = j.cipher {
+        let suite = CipherSuite::parse(single).ok_or_else(|| {
+            Error::Config(format!(
+                "encryption: unknown cipher '{}' (supported: none, chacha20-poly1305, aes-128-gcm, ascon-128a, chacha20)",
+                single
+            ))
+        })?;
+        if suite != CipherSuite::None && !parsed_ciphers.contains(&suite) {
+            parsed_ciphers.insert(0, suite);
+        }
+    }
+
+    let explicit_none = j
+        .cipher
+        .as_deref()
+        .and_then(CipherSuite::parse)
+        .is_some_and(|c| c == CipherSuite::None)
+        && parsed_ciphers.is_empty();
+
+    let enabled = match j.enabled {
+        Some(false) => false,
+        Some(true) => {
+            if explicit_none {
+                return Err(Error::Config(
+                    "encryption.enabled is true but cipher is 'none'".into(),
+                ));
+            }
+            true
+        }
+        None => !parsed_ciphers.is_empty(),
+    };
+
+    let ciphers = if enabled {
+        if parsed_ciphers.is_empty() {
+            CipherSuite::default_negotiation_list()
+        } else {
+            parsed_ciphers
+        }
+    } else {
+        Vec::new()
+    };
+
+    let rekey_interval_secs = j.rekey_interval_secs.unwrap_or(3600);
+    if enabled && rekey_interval_secs < 10 {
+        return Err(Error::Config(
+            "encryption.rekey_interval_secs must be at least 10".into(),
+        ));
+    }
+
+    Ok(EncryptionConfig {
+        enabled,
+        ciphers,
+        rekey_interval_secs,
+    })
+}
+
+fn parse_range_u8(v: &serde_json::Value, default_rand: (u8, u8)) -> Result<(u8, u8)> {
+    if let Some(n) = v.as_u64() {
+        let val =
+            u8::try_from(n).map_err(|_| Error::Config(format!("u8 value {} out of range", n)))?;
+        if val == 0 {
+            return Err(Error::Config("TTL must be between 1 and 255".into()));
+        }
+        return Ok((val, val));
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim().to_ascii_lowercase();
+        if t == "random" {
+            return Ok(default_rand);
+        }
+        if let Some((a, b)) = t.split_once('-') {
+            let lo: u8 = a
+                .trim()
+                .parse()
+                .map_err(|_| Error::Config(format!("invalid range '{}'", s)))?;
+            let hi: u8 = b
+                .trim()
+                .parse()
+                .map_err(|_| Error::Config(format!("invalid range '{}'", s)))?;
+            if lo == 0 || lo > hi {
+                return Err(Error::Config(format!("invalid TTL range '{}'", s)));
+            }
+            return Ok((lo, hi));
+        }
+        let val: u8 = t
+            .parse()
+            .map_err(|_| Error::Config(format!("invalid TTL '{}'", s)))?;
+        if val == 0 {
+            return Err(Error::Config("TTL must be between 1 and 255".into()));
+        }
+        return Ok((val, val));
+    }
+    Err(Error::Config(format!("invalid TTL value '{}'", v)))
+}
+
+fn parse_range_u16(v: &serde_json::Value, default_rand: (u16, u16)) -> Result<(u16, u16)> {
+    if let Some(n) = v.as_u64() {
+        let val =
+            u16::try_from(n).map_err(|_| Error::Config(format!("u16 value {} out of range", n)))?;
+        return Ok((val, val));
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim().to_ascii_lowercase();
+        if t == "random" {
+            return Ok(default_rand);
+        }
+        if let Some((a, b)) = t.split_once('-') {
+            let lo: u16 = a
+                .trim()
+                .parse()
+                .map_err(|_| Error::Config(format!("invalid range '{}'", s)))?;
+            let hi: u16 = b
+                .trim()
+                .parse()
+                .map_err(|_| Error::Config(format!("invalid range '{}'", s)))?;
+            if lo > hi {
+                return Err(Error::Config(format!("invalid range '{}'", s)));
+            }
+            return Ok((lo, hi));
+        }
+        if let Some(n) = parse_u32_value(v).and_then(|x| u16::try_from(x).ok()) {
+            return Ok((n, n));
+        }
+    }
+    Err(Error::Config(format!("invalid u16/range value '{}'", v)))
+}
+
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
+    let cleaned: String = s
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| s.trim().strip_prefix("0X"))
+        .unwrap_or(s.trim())
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' '))
+        .collect();
+    if cleaned.is_empty() || cleaned.len() % 2 != 0 {
+        return Err(Error::Config(format!("invalid hex byte string '{}'", s)));
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for i in (0..cleaned.len()).step_by(2) {
+        let b = u8::from_str_radix(&cleaned[i..i + 2], 16)
+            .map_err(|_| Error::Config(format!("invalid hex byte string '{}'", s)))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn parse_tls_version(v: &serde_json::Value) -> Result<u16> {
+    if let Some(s) = v.as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1.0" | "tls1.0" => return Ok(0x0301),
+            "1.1" | "tls1.1" => return Ok(0x0302),
+            "1.2" | "tls1.2" | "1.3" | "tls1.3" => return Ok(0x0303),
+            _ => {}
+        }
+    }
+    let val = parse_u32_value(v)
+        .and_then(|x| u16::try_from(x).ok())
+        .ok_or_else(|| Error::Config(format!("invalid tls_version '{}'", v)))?;
+    if (val >> 8) != 0x03 {
+        return Err(Error::Config(format!(
+            "tls_version 0x{:04x} must have major byte 0x03",
+            val
+        )));
+    }
+    Ok(val)
+}
+
+fn build_protocol(j: Option<JsonProtocol>, is_incoming: bool) -> Result<Protocol> {
     let mut p = Protocol::default();
-    let j = match j {
-        Some(v) => v,
-        None => return p,
+    if is_incoming {
+        p.mode = "any".into();
+    }
+    let Some(j) = j else {
+        return Ok(p);
     };
 
     if let Some(name) = j.name.or(j.mode) {
-        p.mode = name.to_lowercase();
+        let mode = name.trim().to_ascii_lowercase();
+        let valid = matches!(
+            mode.as_str(),
+            "udp" | "tcp" | "icmp" | "gre" | "ipip" | "esp" | "tls" | "quic" | "dns"
+        ) || (is_incoming && (mode.is_empty() || mode == "any"));
+        if !valid {
+            return Err(Error::Config(format!(
+                "unsupported protocol '{}' (supported: udp, tcp, icmp, gre, ipip, esp, tls, quic, dns{})",
+                name,
+                if is_incoming { ", any" } else { "" }
+            )));
+        }
+        p.mode = mode;
     }
 
     let opts = j.options.unwrap_or_default();
 
+    // Common IPv4 & padding options
+    if let Some(ref v) = opts.ttl {
+        let (lo, hi) = parse_range_u8(v, (48, 128))?;
+        p.ttl_min = lo;
+        p.ttl_max = hi;
+    }
+    if let Some(ref v) = opts.dscp.or(opts.tos) {
+        let val = parse_u32_value(v)
+            .and_then(|x| u8::try_from(x).ok())
+            .ok_or_else(|| Error::Config(format!("invalid dscp/tos '{}'", v)))?;
+        p.dscp_tos = val;
+    }
+    if let Some(df) = opts.df {
+        p.dont_fragment = df;
+    }
+    if let Some(ref id_mode) = opts.ip_id {
+        p.ip_id_random = id_mode.trim().eq_ignore_ascii_case("random");
+    }
+    if let Some(min_p) = opts.pad_min {
+        p.pad_min = min_p;
+    }
+    if let Some(max_p) = opts.pad_max {
+        p.pad_max = max_p;
+    } else if opts.pad_min.is_some() {
+        p.pad_max = p.pad_min;
+    }
+    if p.pad_min > p.pad_max || p.pad_max > 256 {
+        return Err(Error::Config(format!(
+            "invalid padding bounds pad_min={} pad_max={} (must satisfy 0 <= pad_min <= pad_max <= 256)",
+            p.pad_min, p.pad_max
+        )));
+    }
+
+    // UDP options
+    if let Some(csum) = opts.udp_checksum {
+        p.udp_checksum = csum;
+    }
+
+    // TCP options
     if let Some(f) = opts.flags {
         p.flags = f;
     }
-
     let seq_str = opts.seq.or(opts.tcp_seq);
     if let Some(ref s) = seq_str {
-        p.tcp_seq_mode = match s.to_lowercase().as_str() {
+        p.tcp_seq_mode = match s.trim().to_ascii_lowercase().as_str() {
             "random" => TcpSeqMode::Random,
             "sequential" => TcpSeqMode::Sequential,
             _ => TcpSeqMode::Fixed,
         };
     }
-
     if let Some(v) = opts.tcp_seq_base {
         p.tcp_seq_base = parse_u32_value(&v).unwrap_or(0x1234_5678);
     }
     if let Some(v) = opts.tcp_ack_base {
         p.tcp_ack_base = parse_u32_value(&v).unwrap_or(0x8765_4321);
     }
+    if let Some(ref v) = opts.window {
+        let (lo, hi) = parse_range_u16(v, (16384, 65535))?;
+        p.tcp_win_min = lo;
+        p.tcp_win_max = hi;
+    }
+    p.tcp_mss = opts.tcp_mss;
+    p.tcp_wscale = opts.tcp_wscale.map(|w| w.min(14));
+    p.tcp_sack = opts.tcp_sack.unwrap_or(false);
+    p.tcp_timestamps = opts.tcp_timestamps.unwrap_or(false);
+
+    // ICMP options
     if let Some(t) = opts.icmp_type {
         p.icmp_type = t;
     }
     if let Some(c) = opts.icmp_code {
         p.icmp_code = c;
     }
+    if let Some(ref v) = opts.icmp_id {
+        if v.as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("random"))
+        {
+            p.icmp_id = None;
+        } else {
+            let id = parse_u32_value(v)
+                .and_then(|x| u16::try_from(x).ok())
+                .ok_or_else(|| Error::Config(format!("invalid icmp_id '{}'", v)))?;
+            p.icmp_id = Some(id);
+        }
+    }
+    if let Some(ref s) = opts.icmp_seq {
+        p.icmp_seq_mode = match s.trim().to_ascii_lowercase().as_str() {
+            "random" => TcpSeqMode::Random,
+            "fixed" => TcpSeqMode::Fixed,
+            _ => TcpSeqMode::Sequential,
+        };
+    }
 
-    p
+    // GRE options
+    if let Some(ref v) = opts.gre_proto {
+        p.gre_proto = parse_u32_value(v)
+            .and_then(|x| u16::try_from(x).ok())
+            .ok_or_else(|| Error::Config(format!("invalid gre_proto '{}'", v)))?;
+    }
+    if let Some(ref v) = opts.gre_key {
+        p.gre_key = Some(
+            parse_u32_value(v).ok_or_else(|| Error::Config(format!("invalid gre_key '{}'", v)))?,
+        );
+    }
+    if let Some(seq) = opts.gre_seq {
+        p.gre_seq = seq;
+    }
+
+    // IPIP options
+    if let Some(ref s) = opts.inner_src {
+        let ip: Ipv4Addr = s
+            .parse()
+            .map_err(|_| Error::Config(format!("invalid inner_src IPv4 '{}'", s)))?;
+        p.inner_src = Some(u32::from(ip));
+    }
+    if let Some(ref s) = opts.inner_dst {
+        let ip: Ipv4Addr = s
+            .parse()
+            .map_err(|_| Error::Config(format!("invalid inner_dst IPv4 '{}'", s)))?;
+        p.inner_dst = Some(u32::from(ip));
+    }
+    if let Some(t) = opts.inner_ttl {
+        p.inner_ttl = t.max(1);
+    }
+
+    // ESP options
+    if let Some(ref v) = opts.esp_spi {
+        if v.as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("random"))
+        {
+            p.esp_spi = None;
+        } else {
+            let spi = parse_u32_value(v)
+                .ok_or_else(|| Error::Config(format!("invalid esp_spi '{}'", v)))?;
+            p.esp_spi = Some(spi);
+        }
+    }
+    if let Some(ref s) = opts.esp_seq {
+        p.esp_seq_random = s.trim().eq_ignore_ascii_case("random");
+    }
+
+    // TLS record options
+    if let Some(rt) = opts.tls_record_type {
+        if !(0x14..=0x17).contains(&rt) {
+            return Err(Error::Config(format!(
+                "invalid tls_record_type {} (expected 20..=23 / 0x14..=0x17)",
+                rt
+            )));
+        }
+        p.tls_record_type = rt;
+    }
+    if let Some(ref v) = opts.tls_version {
+        p.tls_version = parse_tls_version(v)?;
+    }
+
+    // QUIC short-header options
+    if let Some(ref hex) = opts.quic_dcid {
+        let bytes = parse_hex_bytes(hex)?;
+        if !(4..=20).contains(&bytes.len()) {
+            return Err(Error::Config(format!(
+                "quic_dcid length {} must be between 4 and 20 bytes",
+                bytes.len()
+            )));
+        }
+        p.quic_dcid_len = bytes.len();
+        p.quic_dcid = Some(bytes);
+    } else if let Some(len) = opts.quic_dcid_len {
+        if !(4..=20).contains(&len) {
+            return Err(Error::Config(format!(
+                "quic_dcid_len {} must be between 4 and 20",
+                len
+            )));
+        }
+        p.quic_dcid_len = len as usize;
+    }
+    if let Some(spin) = opts.quic_spin {
+        p.quic_spin = spin;
+    }
+
+    // DNS EDNS0 options
+    if let Some(ref dom) = opts.dns_domain {
+        let trimmed = dom.trim();
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return Err(Error::Config(format!("invalid dns_domain '{}'", dom)));
+        }
+        p.dns_domain = trimmed.to_owned();
+    }
+    if let Some(qt) = opts.dns_qtype {
+        p.dns_qtype = qt;
+    }
+    if let Some(ref m) = opts.dns_mode {
+        p.dns_is_response = m.trim().eq_ignore_ascii_case("response");
+    }
+
+    Ok(p)
 }
 
 fn build_peer(j: JsonPeer, policy: &[FirewallRule], interfaces: &[Interface]) -> Result<Peer> {
@@ -827,20 +1423,17 @@ fn build_peer(j: JsonPeer, policy: &[FirewallRule], interfaces: &[Interface]) ->
     let addr_be = parse_ipv4_be(&j.address)
         .ok_or_else(|| Error::Config(format!("invalid peer address '{}'", j.address)))?;
 
-    let rule_tag = j.rule.clone().unwrap_or_default();
+    let policy_tag = j.policy.clone().unwrap_or_default();
     let interface_tag = j.interface.clone().unwrap_or_default();
-    let rule_index = if rule_tag.is_empty() {
+    let policy_index = if policy_tag.is_empty() {
         -1
     } else {
         policy
             .iter()
-            .position(|r| r.tag == rule_tag)
+            .position(|r| r.tag == policy_tag)
             .map(|i| i as i32)
             .ok_or_else(|| {
-                Error::Config(format!(
-                    "peer references unknown policy rule '{}'",
-                    rule_tag
-                ))
+                Error::Config(format!("peer references unknown policy '{}'", policy_tag))
             })?
     };
     let interface_index = if interface_tag.is_empty() {
@@ -867,18 +1460,40 @@ fn build_peer(j: JsonPeer, policy: &[FirewallRule], interfaces: &[Interface]) ->
         hid: j.hid,
         address: j.address,
         addr_be,
-        rule_tag,
+        policy_tag,
         interface_tag,
-        rule_index,
+        policy_index,
         interface_index,
         forwards,
     })
 }
 
+fn parse_forward_protocol(raw: Option<&str>) -> Result<ForwardProtocol> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("udp") => Ok(ForwardProtocol::Udp),
+        Some("tcp") => Ok(ForwardProtocol::Tcp),
+        Some("both") => Ok(ForwardProtocol::Both),
+        Some(other) => Err(Error::Config(format!(
+            "forwarder.protocol '{}' must be 'udp', 'tcp', or 'both'",
+            other
+        ))),
+    }
+}
+
 fn build_forwarder(j: JsonForwarder) -> Result<Forwarder> {
     let bind = parse_host_port(&j.bind, "forwarder.bind")?;
     let redirect = parse_host_port(&j.redirect, "forwarder.redirect")?;
-    Ok(Forwarder { bind, redirect })
+    if redirect.port == 0 {
+        return Err(Error::Config(
+            "forwarder.redirect port must be between 1 and 65535".into(),
+        ));
+    }
+    let protocol = parse_forward_protocol(j.protocol.as_deref())?;
+    Ok(Forwarder {
+        bind,
+        redirect,
+        protocol,
+    })
 }
 
 fn build_fastpath(j: JsonFastpath) -> FastpathSettings {
@@ -966,6 +1581,23 @@ fn detect_iface_index(name: &str) -> Option<i32> {
     Some(unsafe { ifr.ifr_ifru.ifru_ifindex })
 }
 
+fn detect_iface_ipv4(name: &str) -> Option<u32> {
+    let ifr = ioctl_ifreq(name, libc::SIOCGIFADDR as _)?;
+    unsafe {
+        let sa: libc::sockaddr = ifr.ifr_ifru.ifru_addr;
+        if sa.sa_family != libc::AF_INET as libc::sa_family_t {
+            return None;
+        }
+        let mut sin: libc::sockaddr_in = std::mem::zeroed();
+        std::ptr::copy_nonoverlapping(
+            &sa as *const libc::sockaddr as *const u8,
+            &mut sin as *mut libc::sockaddr_in as *mut u8,
+            std::mem::size_of::<libc::sockaddr>().min(std::mem::size_of::<libc::sockaddr_in>()),
+        );
+        Some(u32::from_be(sin.sin_addr.s_addr))
+    }
+}
+
 pub fn parse_host_port(s: &str, what: &str) -> Result<Endpoint> {
     let colon = s
         .rfind(':')
@@ -993,6 +1625,13 @@ fn parse_ipv4_be(s: &str) -> Option<u32> {
 #[inline]
 pub fn ipv4_be_to_bytes(addr_be: u32) -> [u8; 4] {
     addr_be.to_ne_bytes()
+}
+
+/// Convert a network-byte-order IPv4 `u32` (as produced by `parse_ipv4_be`)
+/// into a host-byte-order `u32` matching `u32::from(Ipv4Addr)`.
+#[inline]
+pub fn ipv4_be_to_host(addr_be: u32) -> u32 {
+    u32::from_be_bytes(ipv4_be_to_bytes(addr_be))
 }
 
 fn parse_cidr(s: &str) -> Option<Cidr> {
@@ -1125,7 +1764,6 @@ fn parse_u32_value(v: &serde_json::Value) -> Option<u32> {
     None
 }
 
-#[allow(dead_code)]
 fn random_ephemeral_port() -> u16 {
     1024 + (random_u32() % (65535 - 1024 + 1)) as u16
 }
@@ -1150,13 +1788,24 @@ pub fn dump(cfg: &Config) {
     }
     for (i, peer) in cfg.peers.iter().enumerate() {
         log_debug!(
-            "peer[{}]: hid={}... address={} rule={} forwards={}",
+            "peer[{}]: hid={}... address={} policy={} forwards={}",
             i,
             &peer.hid[..peer.hid.len().min(4)],
             peer.address,
-            peer.rule_tag,
+            peer.policy_tag,
             peer.forwards.len()
         );
+        for (j, fwd) in peer.forwards.iter().enumerate() {
+            log_debug!(
+                "  forward[{}]: {}:{} -> {}:{} proto={}",
+                j,
+                fwd.bind.address,
+                fwd.bind.port,
+                fwd.redirect.address,
+                fwd.redirect.port,
+                fwd.protocol.as_str()
+            );
+        }
     }
 }
 
@@ -1294,5 +1943,186 @@ mod tests {
         assert_eq!(subnets.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_forward_protocol_default_valid_and_invalid() {
+        let def = build_forwarder(JsonForwarder {
+            bind: "0.0.0.0:9000".into(),
+            redirect: "192.168.1.100:9000".into(),
+            protocol: None,
+        })
+        .unwrap();
+        assert_eq!(def.protocol, ForwardProtocol::Udp);
+        assert!(def.protocol.allows_udp());
+        assert!(!def.protocol.allows_tcp());
+
+        let tcp = build_forwarder(JsonForwarder {
+            bind: "0.0.0.0:8443".into(),
+            redirect: "192.168.1.100:443".into(),
+            protocol: Some("TCP".into()),
+        })
+        .unwrap();
+        assert_eq!(tcp.protocol, ForwardProtocol::Tcp);
+        assert!(!tcp.protocol.allows_udp());
+        assert!(tcp.protocol.allows_tcp());
+
+        let both = build_forwarder(JsonForwarder {
+            bind: "0.0.0.0:5353".into(),
+            redirect: "192.168.1.100:53".into(),
+            protocol: Some("both".into()),
+        })
+        .unwrap();
+        assert_eq!(both.protocol, ForwardProtocol::Both);
+        assert!(both.protocol.allows_udp());
+        assert!(both.protocol.allows_tcp());
+
+        assert!(build_forwarder(JsonForwarder {
+            bind: "0.0.0.0:9000".into(),
+            redirect: "192.168.1.100:9000".into(),
+            protocol: Some("sctp".into()),
+        })
+        .is_err());
+
+        assert!(build_forwarder(JsonForwarder {
+            bind: "0.0.0.0:9000".into(),
+            redirect: "192.168.1.100:0".into(),
+            protocol: Some("udp".into()),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn test_peer_policy_field_and_legacy_rule_alias() {
+        let p_new: JsonPeer = serde_json::from_str(
+            r#"{ "hid": "servernode", "address": "10.0.0.2", "policy": "default" }"#,
+        )
+        .unwrap();
+        assert_eq!(p_new.policy.as_deref(), Some("default"));
+
+        let p_legacy: JsonPeer = serde_json::from_str(
+            r#"{ "hid": "servernode", "address": "10.0.0.2", "rule": "strict" }"#,
+        )
+        .unwrap();
+        assert_eq!(p_legacy.policy.as_deref(), Some("strict"));
+    }
+
+    #[test]
+    fn test_ipv4_be_to_host_and_detect_lo_ipv4() {
+        let be = parse_ipv4_be("192.168.1.100").unwrap();
+        assert_eq!(
+            ipv4_be_to_host(be),
+            u32::from(Ipv4Addr::new(192, 168, 1, 100))
+        );
+        assert_eq!(
+            detect_iface_ipv4("lo"),
+            Some(u32::from(Ipv4Addr::new(127, 0, 0, 1)))
+        );
+    }
+
+    #[test]
+    fn test_encryption_config_disabled_by_default_and_validation() {
+        let def = build_encryption(None).unwrap();
+        assert!(!def.enabled);
+        assert!(def.ciphers.is_empty());
+
+        let disabled = build_encryption(Some(JsonEncryption {
+            enabled: Some(false),
+            cipher: Some("chacha20-poly1305".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(!disabled.enabled);
+
+        let enabled_default = build_encryption(Some(JsonEncryption {
+            enabled: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(enabled_default.enabled);
+        assert_eq!(enabled_default.ciphers.len(), 4);
+
+        let enabled_custom = build_encryption(Some(JsonEncryption {
+            enabled: Some(true),
+            ciphers: Some(vec!["ascon-128a".into(), "chacha20".into()]),
+            rekey_interval_secs: Some(60),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(
+            enabled_custom.ciphers,
+            vec![CipherSuite::Ascon128a, CipherSuite::ChaCha20]
+        );
+        assert_eq!(enabled_custom.rekey_interval_secs, 60);
+
+        // Unknown cipher rejected
+        assert!(build_encryption(Some(JsonEncryption {
+            enabled: Some(true),
+            cipher: Some("rc4".into()),
+            ..Default::default()
+        }))
+        .is_err());
+
+        // Too-short rekey interval rejected
+        assert!(build_encryption(Some(JsonEncryption {
+            enabled: Some(true),
+            rekey_interval_secs: Some(5),
+            ..Default::default()
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn test_extended_protocols_and_header_options_parsing() {
+        for name in [
+            "udp", "tcp", "icmp", "gre", "ipip", "esp", "tls", "quic", "dns",
+        ] {
+            let p = build_protocol(
+                Some(JsonProtocol {
+                    name: Some(name.into()),
+                    mode: None,
+                    options: Some(JsonProtocolOptions {
+                        ttl: Some(serde_json::json!("48-128")),
+                        dscp: Some(serde_json::json!(46)),
+                        df: Some(true),
+                        ip_id: Some("random".into()),
+                        pad_min: Some(4),
+                        pad_max: Some(32),
+                        window: Some(serde_json::json!("16384-65535")),
+                        tcp_mss: Some(1460),
+                        tcp_wscale: Some(7),
+                        tcp_sack: Some(true),
+                        tcp_timestamps: Some(true),
+                        gre_key: Some(serde_json::json!("0x12345678")),
+                        gre_seq: Some(true),
+                        esp_spi: Some(serde_json::json!("0xdeadbeef")),
+                        tls_version: Some(serde_json::json!("1.3")),
+                        quic_dcid: Some("0102030405060708".into()),
+                        dns_domain: Some("static.example.org".into()),
+                        ..Default::default()
+                    }),
+                }),
+                false,
+            )
+            .unwrap();
+            assert_eq!(p.mode, name);
+            assert_eq!((p.ttl_min, p.ttl_max), (48, 128));
+            assert_eq!((p.tcp_win_min, p.tcp_win_max), (16384, 65535));
+            assert_eq!(p.gre_key, Some(0x1234_5678));
+            assert_eq!(p.esp_spi, Some(0xDEAD_BEEF));
+            assert_eq!(p.tls_version, 0x0303);
+            assert_eq!(p.quic_dcid_len, 8);
+        }
+
+        // Unknown protocol rejected
+        assert!(build_protocol(
+            Some(JsonProtocol {
+                name: Some("sctp".into()),
+                mode: None,
+                options: None,
+            }),
+            false,
+        )
+        .is_err());
     }
 }
