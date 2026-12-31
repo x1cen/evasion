@@ -545,10 +545,30 @@ mod tests {
     #[ignore = "requires CAP_NET_RAW on Linux"]
     fn test_raw_socket_does_not_receive_own_outgoing_frame() {
         let sock = RawSocket::open("lo", 1, None, None).expect("open lo raw socket");
-        let frame = [0u8; 60];
+        // Use IEEE 802.1 local experimental EtherType (0x88B5) so unrelated traffic does not match.
+        let mut frame = [0u8; 60];
+        frame[12..14].copy_from_slice(&[0x88, 0xB5]);
+        frame[14..22].copy_from_slice(b"EVASION!");
         let _ = sock.send(&frame);
+
         let mut buf = [0u8; 256];
-        let n = sock.recv(&mut buf).expect("recv failed");
-        assert_eq!(n, 0, "own outgoing frame must be filtered");
+        let mut matched = 0usize;
+        for _ in 0..8 {
+            let n = sock.recv(&mut buf).expect("recv failed");
+            if n == 0 {
+                break;
+            }
+            if n >= 22 && buf[12..22] == frame[12..22] {
+                matched += 1;
+            }
+        }
+        // On Linux `lo`, the loopback driver loops a transmitted frame back as an
+        // incoming `PACKET_HOST` frame (1 copy), while `PACKET_OUTGOING` suppression
+        // prevents the duplicate outgoing tap copy (which would yield 2 copies).
+        assert!(
+            matched <= 1,
+            "expected at most 1 looped-back ingress copy (no PACKET_OUTGOING echo), got {}",
+            matched
+        );
     }
 }
