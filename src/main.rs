@@ -12,7 +12,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use evasion::{
     api, client,
     config::{self, Mode, HID_LEN},
-    fastpath, log_info, log_warn, logger, metrics, rcu, server,
+    fastpath, log_info, log_warn, logger, metrics,
+    probe::{self, ProbeConfig},
+    rcu, server,
 };
 
 // ── Subcommands ───────────────────────────────────────────────────────────────
@@ -29,6 +31,15 @@ enum Cmd {
         log_level: Option<String>,
         #[arg(long)]
         fastpath_info: bool,
+        /// Path to a .txt file of candidate probe IPv4s, CIDRs, or ranges
+        #[arg(long)]
+        probe: Option<String>,
+        /// Shared signature authenticating probe packets (required with --probe)
+        #[arg(long)]
+        signature: Option<String>,
+        /// Read probe signature from file (alternative to --signature)
+        #[arg(long)]
+        signature_file: Option<String>,
     },
     /// List all available network interfaces with index, MAC and flags
     ListIfaces,
@@ -37,6 +48,15 @@ enum Cmd {
         /// How many HIDs to generate
         #[arg(short, long, default_value = "1")]
         count: u32,
+    },
+    /// Generate a cryptographically random probe authentication signature
+    GenSignature {
+        /// How many signatures to generate
+        #[arg(short, long, default_value = "1")]
+        count: u32,
+        /// Random entropy in bytes (16..=64; output is 2x hex characters)
+        #[arg(short, long, default_value = "32")]
+        bytes: usize,
     },
     /// Validate a config file and print a summary (does not start the daemon)
     CheckConfig {
@@ -50,6 +70,15 @@ enum Cmd {
         /// Treat configuration warnings as errors (non-zero exit code)
         #[arg(long)]
         strict: bool,
+        /// Optionally validate a --probe IP/CIDR list file alongside the config
+        #[arg(long)]
+        probe: Option<String>,
+        /// Shared probe signature (required when --probe is passed to check-config)
+        #[arg(long)]
+        signature: Option<String>,
+        /// Read probe signature from file
+        #[arg(long)]
+        signature_file: Option<String>,
     },
     /// Show live metrics from a running evasion instance via its management API
     Status {
@@ -124,6 +153,15 @@ struct Cli {
     log_level: Option<String>,
     #[arg(long)]
     fastpath_info: bool,
+    /// Path to a .txt file of candidate probe IPv4s, CIDRs, or ranges
+    #[arg(long)]
+    probe: Option<String>,
+    /// Shared signature authenticating probe packets (required with --probe)
+    #[arg(long)]
+    signature: Option<String>,
+    /// Read probe signature from file (alternative to --signature)
+    #[arg(long)]
+    signature_file: Option<String>,
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -268,12 +306,106 @@ fn cmd_gen_hid(count: u32) {
     }
 }
 
-fn cmd_check_config(path: &str, mode: &CliMode, offline: bool, strict: bool) {
+fn cmd_gen_signature(count: u32, bytes: usize) {
+    if !(16..=64).contains(&bytes) {
+        eprintln!(
+            "evasion: --bytes {} must be between 16 and 64 (default 32)",
+            bytes
+        );
+        std::process::exit(1);
+    }
+    for _ in 0..count {
+        match probe::generate_signature_hex(bytes) {
+            Ok(sig) => println!("{}", sig),
+            Err(e) => {
+                eprintln!("evasion: getrandom failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+struct ProbeCliArgs {
+    probe_file: Option<String>,
+    signature: Option<String>,
+    signature_file: Option<String>,
+}
+
+fn resolve_probe_args(
+    args: &ProbeCliArgs,
+) -> Result<Option<(String, String, ProbeConfig)>, String> {
+    let Some(ref probe_path) = args.probe_file else {
+        if args.signature.is_some() || args.signature_file.is_some() {
+            return Err("--signature / --signature-file requires --probe <FILE>".into());
+        }
+        return Ok(None);
+    };
+
+    let secret = if let Some(ref sf) = args.signature_file {
+        let raw = std::fs::read_to_string(sf)
+            .map_err(|e| format!("cannot read signature file '{}': {}", sf, e))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("signature file '{}' is empty", sf));
+        }
+        trimmed
+    } else if let Some(ref sig) = args.signature {
+        let trimmed = sig.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(
+                "--signature must not be empty (generate one with: evasion gen-signature)".into(),
+            );
+        }
+        trimmed
+    } else if let Ok(env_sig) = std::env::var("EVASION_PROBE_SIGNATURE") {
+        let trimmed = env_sig.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(
+                "EVASION_PROBE_SIGNATURE is empty (generate one with: evasion gen-signature)"
+                    .into(),
+            );
+        }
+        trimmed
+    } else {
+        return Err(
+            "--probe requires --signature <SIG> (or --signature-file / EVASION_PROBE_SIGNATURE; generate one with: evasion gen-signature)".into(),
+        );
+    };
+
+    let probe_cfg = ProbeConfig::load(Path::new(probe_path), &secret).map_err(|e| e.to_string())?;
+    Ok(Some((probe_path.clone(), secret, probe_cfg)))
+}
+
+fn cmd_check_config(
+    path: &str,
+    mode: &CliMode,
+    offline: bool,
+    strict: bool,
+    probe_args: &ProbeCliArgs,
+) {
     let cfg_mode = match mode {
         CliMode::Server => Mode::Server,
         CliMode::Client => Mode::Client,
     };
-    let (cfg_opt, report) = config::validate_file(Path::new(path), cfg_mode, !offline);
+    let (cfg_opt, mut report) = config::validate_file(Path::new(path), cfg_mode, !offline);
+
+    let probe_resolved = match resolve_probe_args(probe_args) {
+        Ok(Some((p_path, secret, p_cfg))) => {
+            if secret.len() < 16 {
+                report.warn(
+                    "--signature",
+                    format!("probe signature is short ({} chars)", secret.len()),
+                    Some("generate a strong 64-char hex signature with: evasion gen-signature"),
+                );
+            }
+            Some((p_path, p_cfg))
+        }
+        Ok(None) => None,
+        Err(msg) => {
+            report.error("--probe", msg, None);
+            None
+        }
+    };
 
     let err_cnt = report.error_count();
     let warn_cnt = report.warning_count();
@@ -320,6 +452,14 @@ fn cmd_check_config(path: &str, mode: &CliMode, offline: bool, strict: bool) {
             cfg.policy.len(),
             cfg.peers.len()
         );
+        if let Some((ref p_path, ref p_cfg)) = probe_resolved {
+            println!(
+                "  probe: file='{}' blocks={} candidate_ips={} signature=<set>",
+                p_path,
+                p_cfg.pool.block_count(),
+                p_cfg.pool.total_hosts()
+            );
+        }
         for iface in &cfg.interfaces {
             println!(
                 "  interface '{}': in={} out={} frag={}",
@@ -574,13 +714,25 @@ fn main() {
             cmd_gen_hid(count);
             return;
         }
+        Some(Cmd::GenSignature { count, bytes }) => {
+            cmd_gen_signature(count, bytes);
+            return;
+        }
         Some(Cmd::CheckConfig {
             config,
             mode,
             offline,
             strict,
+            probe,
+            signature,
+            signature_file,
         }) => {
-            cmd_check_config(&config, &mode, offline, strict);
+            let probe_args = ProbeCliArgs {
+                probe_file: probe,
+                signature,
+                signature_file,
+            };
+            cmd_check_config(&config, &mode, offline, strict, &probe_args);
             return;
         }
         Some(Cmd::Status {
@@ -618,12 +770,20 @@ fn main() {
             config,
             log_level,
             fastpath_info,
+            probe,
+            signature,
+            signature_file,
         }) => {
             if fastpath_info {
                 println!("fastpath: {}", fastpath::describe());
                 return;
             }
-            run(mode, config, log_level);
+            let probe_args = ProbeCliArgs {
+                probe_file: probe,
+                signature,
+                signature_file,
+            };
+            run(mode, config, log_level, probe_args);
             return;
         }
         None => {}
@@ -642,10 +802,20 @@ fn main() {
             std::process::exit(1);
         }
     };
-    run(mode, cli.config, cli.log_level);
+    let probe_args = ProbeCliArgs {
+        probe_file: cli.probe,
+        signature: cli.signature,
+        signature_file: cli.signature_file,
+    };
+    run(mode, cli.config, cli.log_level, probe_args);
 }
 
-fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
+fn run(
+    mode: CliMode,
+    config_path: String,
+    log_level_override: Option<String>,
+    probe_args: ProbeCliArgs,
+) {
     let (cfg_mode, mode_str) = match mode {
         CliMode::Client => (Mode::Client, "client"),
         CliMode::Server => (Mode::Server, "server"),
@@ -661,6 +831,14 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         }
     }
 
+    let resolved_probe = match resolve_probe_args(&probe_args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("evasion: {}", msg);
+            std::process::exit(1);
+        }
+    };
+
     let (cfg_opt, report) = config::validate_file(Path::new(&config_path), cfg_mode, true);
     if report.has_errors() {
         eprintln!(
@@ -671,13 +849,25 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         eprint!("{}", report.format_human());
         std::process::exit(1);
     }
-    let cfg = match cfg_opt {
+    let mut cfg = match cfg_opt {
         Some(c) => c,
         None => {
             eprintln!("evasion: config validation failed");
             std::process::exit(1);
         }
     };
+
+    let mut short_probe_sig_len: Option<usize> = None;
+    let probe_reload_meta: Option<(String, String)> =
+        if let Some((p_path, secret, p_cfg)) = resolved_probe {
+            if secret.len() < 16 {
+                short_probe_sig_len = Some(secret.len());
+            }
+            cfg.probe = Some(p_cfg);
+            Some((p_path, secret))
+        } else {
+            None
+        };
 
     let mut log_settings = cfg.logger.clone();
     if let Some(ref level_str) = log_level_override {
@@ -692,6 +882,12 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         mode_str
     );
     log_info!("config: {}", config_path);
+    if let Some(sig_len) = short_probe_sig_len {
+        log_warn!(
+            "probe signature is short ({} chars); generate a stronger secret with 'evasion gen-signature'",
+            sig_len
+        );
+    }
     for w in report.warnings() {
         if w.path.is_empty() {
             log_warn!("config warning: {}", w.message);
@@ -767,9 +963,24 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
                         config::validate_file(Path::new(&path2), cfg_mode, true);
                     if rep.has_errors() {
                         log_warn!("hot-reload failed: {}", rep.format_errors_compact());
-                    } else if let Some(new_cfg) = new_cfg_opt {
+                    } else if let Some(mut new_cfg) = new_cfg_opt {
                         for w in rep.warnings() {
                             log_warn!("hot-reload config warning ({}): {}", w.path, w.message);
+                        }
+                        if let Some((ref p_path, ref p_secret)) = probe_reload_meta {
+                            match ProbeConfig::load(Path::new(p_path), p_secret) {
+                                Ok(new_probe) => {
+                                    new_cfg.probe = Some(new_probe);
+                                }
+                                Err(e) => {
+                                    log_warn!(
+                                        "hot-reload probe file '{}' failed ({}); keeping active probe list",
+                                        p_path,
+                                        e
+                                    );
+                                    new_cfg.probe = cfg2.load().probe.clone();
+                                }
+                            }
                         }
                         cfg2.swap(new_cfg);
                         metrics::global()
@@ -889,5 +1100,66 @@ mod tests {
             "--strict",
         ]);
         assert!(c.is_ok());
+    }
+
+    #[test]
+    fn test_cli_parses_probe_signature_and_gen_signature() {
+        let gs = Cli::try_parse_from(["evasion", "gen-signature", "--count", "3", "--bytes", "24"]);
+        assert!(gs.is_ok());
+
+        let run_probe = Cli::try_parse_from([
+            "evasion",
+            "run",
+            "--mode",
+            "client",
+            "--config",
+            "examples/client.json",
+            "--probe",
+            "ips.txt",
+            "--signature",
+            "0123456789abcdef0123456789abcdef",
+        ]);
+        assert!(run_probe.is_ok());
+
+        let legacy_probe = Cli::try_parse_from([
+            "evasion",
+            "--mode",
+            "server",
+            "--config",
+            "examples/server.json",
+            "--probe",
+            "ips.txt",
+            "--signature",
+            "0123456789abcdef0123456789abcdef",
+        ]);
+        assert!(legacy_probe.is_ok());
+
+        let check_probe = Cli::try_parse_from([
+            "evasion",
+            "check-config",
+            "--config",
+            "examples/server.json",
+            "--mode",
+            "server",
+            "--offline",
+            "--probe",
+            "ips.txt",
+            "--signature",
+            "0123456789abcdef0123456789abcdef",
+        ]);
+        assert!(check_probe.is_ok());
+
+        // --signature without --probe must error cleanly
+        let err = resolve_probe_args(&ProbeCliArgs {
+            probe_file: None,
+            signature: Some("abc".into()),
+            signature_file: None,
+        });
+        assert!(err.is_err());
+
+        // gen-signature output length check
+        let hex = probe::generate_signature_hex(32).unwrap();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }
