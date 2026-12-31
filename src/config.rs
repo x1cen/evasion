@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::crypto::CipherSuite;
 use crate::error::{Error, Result};
 pub use crate::packet::HID_HLEN;
+use crate::probe::ProbeConfig;
 use crate::rng::random_u32;
 
 // ---- capacity constants ----
@@ -852,6 +853,7 @@ pub struct Config {
     pub interfaces: Vec<Interface>,
     pub fastpath: FastpathSettings,
     pub logger: LoggerSettings,
+    pub probe: Option<ProbeConfig>,
 }
 
 #[allow(dead_code)]
@@ -1173,6 +1175,7 @@ fn build_config_with_report(
         interfaces,
         fastpath,
         logger,
+        probe: None,
     })
 }
 
@@ -3531,12 +3534,21 @@ fn random_ephemeral_port() -> u16 {
 
 pub fn dump(cfg: &Config) {
     log_info!(
-        "config loaded: mode={:?} peers={} policy_rules={} interfaces={}",
+        "config loaded: mode={:?} peers={} policy_rules={} interfaces={} probe={}",
         cfg.mode,
         cfg.peers.len(),
         cfg.policy.len(),
-        cfg.interfaces.len()
+        cfg.interfaces.len(),
+        cfg.probe.is_some()
     );
+    if let Some(ref probe) = cfg.probe {
+        log_info!(
+            "probe enabled: file='{}' blocks={} candidate_ips={} signature=<set>",
+            probe.file_path,
+            probe.pool.block_count(),
+            probe.pool.total_hosts()
+        );
+    }
     for (i, rule) in cfg.policy.iter().enumerate() {
         log_debug!(
             "policy[{}]: tag={} out={} in={}",

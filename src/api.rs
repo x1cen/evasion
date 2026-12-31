@@ -452,6 +452,7 @@ mod tests {
             interfaces: Vec::new(),
             fastpath: FastpathSettings::default(),
             logger: LoggerSettings::default(),
+            probe: None,
         }
     }
 

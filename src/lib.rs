@@ -10,6 +10,7 @@ pub mod fastpath;
 pub mod metrics;
 pub mod packet;
 pub mod pool;
+pub mod probe;
 pub mod raw_socket;
 pub mod rcu;
 pub mod rng;
