@@ -15,21 +15,22 @@ use std::time::{Duration, Instant};
 use libc::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
 
 use crate::{
-    config::{ipv4_be_to_bytes, ipv4_be_to_host, Config, HID_LEN},
+    config::{ipv4_be_to_bytes, ipv4_be_to_host, Config, Mode, HID_LEN},
     crypto::CipherSuite,
     epoll::Epoll,
     error::{Error, Result},
     metrics,
     pool::DEFAULT_BUF_SIZE,
+    probe::{ProbeManager, ProbeTxAction},
     raw_socket::{RawSocket, RxBatch, MAX_BATCH},
     rcu::RcuCell,
     rng::random_u32,
     tunnel::{
         bind_tcp_listener_nonblocking, bind_udp_nonblocking, decode_wire_frame, decrypt_if_needed,
-        make_tcp_stream_nonblocking, resolve_iface_index, send_tunnel_packet, DecodeOutcome,
-        DecryptResult, FragReassembler, MsgType, PeerTxState, TcpStreamState, TunnelHeader,
-        WireScratch, DIR_C2S, DIR_S2C, MAX_TCP_CHUNK, MAX_UDP_PAYLOAD, TCP_MAX_RETRIES,
-        TCP_RETRANSMIT_INTERVAL, UDP_SESSION_TIMEOUT,
+        make_tcp_stream_nonblocking, resolve_iface_index, send_tunnel_packet_with_src,
+        DecodeOutcome, DecryptResult, FragReassembler, MsgType, PeerTxState, TcpStreamState,
+        TunnelHeader, WireScratch, DIR_C2S, DIR_S2C, MAX_TCP_CHUNK, MAX_UDP_PAYLOAD,
+        TCP_MAX_RETRIES, TCP_RETRANSMIT_INTERVAL, UDP_SESSION_TIMEOUT,
     },
 };
 
@@ -120,12 +121,18 @@ struct ClientState {
     tcp_by_sid: HashMap<u32, ClientTcpSession>,
     peer_tx: HashMap<[u8; HID_LEN], PeerTxState>,
     pending_kex_tx: HashMap<[u8; HID_LEN], VecDeque<PendingTx>>,
+    pending_probe_tx: HashMap<[u8; HID_LEN], VecDeque<PendingTx>>,
+    probe: Option<ProbeManager>,
     reassembler: FragReassembler,
     scratch: WireScratch,
 }
 
 impl ClientState {
-    fn new() -> Self {
+    fn new(cfg: &Config) -> Self {
+        let probe = cfg
+            .probe
+            .clone()
+            .map(|p| ProbeManager::new(Mode::Client, DIR_C2S, p));
         Self {
             next_bind_tok: 1,
             next_session_id: random_u32().max(1),
@@ -136,6 +143,8 @@ impl ClientState {
             tcp_by_sid: HashMap::new(),
             peer_tx: HashMap::new(),
             pending_kex_tx: HashMap::new(),
+            pending_probe_tx: HashMap::new(),
+            probe,
             reassembler: FragReassembler::new(),
             scratch: WireScratch::new(),
         }
@@ -160,6 +169,74 @@ impl ClientState {
         }
     }
 
+    fn send_probe_actions(
+        &mut self,
+        actions: Vec<ProbeTxAction>,
+        sockets: &[IfaceSockets],
+        cfg: &Config,
+    ) {
+        for act in actions {
+            let Some(&peer_idx) = cfg.hid_map.get(&act.hid) else {
+                continue;
+            };
+            let Some(peer) = cfg.peers.get(peer_idx) else {
+                continue;
+            };
+            let iface_count = sockets.len().min(cfg.interfaces.len());
+            let Some(iface_idx) = resolve_iface_index(peer.interface_index, iface_count) else {
+                metrics::global().drop_send.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let policy = if peer.policy_index >= 0 {
+                cfg.policy.get(peer.policy_index as usize)
+            } else {
+                None
+            };
+            let hdr = TunnelHeader {
+                hid: act.hid,
+                redirect_ip: [0; 4],
+                redirect_port: 0,
+                direction: DIR_C2S,
+                msg_type: act.msg_type,
+                crypto_suite: CipherSuite::None,
+                session_id: 0,
+                seq: 0,
+                payload_len: act.payload.len() as u16,
+            };
+            let tx = self.peer_tx.entry(act.hid).or_default();
+            send_tunnel_packet_with_src(
+                sockets[iface_idx].tx_wire(),
+                &cfg.interfaces[iface_idx],
+                peer,
+                policy,
+                &hdr,
+                &act.payload,
+                tx,
+                &mut self.scratch,
+                Some(act.src_ip),
+            );
+        }
+    }
+
+    fn flush_pending_probe(&mut self, hid: &[u8; HID_LEN], sockets: &[IfaceSockets], cfg: &Config) {
+        let Some(mut queue) = self.pending_probe_tx.remove(hid) else {
+            return;
+        };
+        while let Some(tx) = queue.pop_front() {
+            self.send_to_server(
+                &tx.hid,
+                tx.rip,
+                tx.rport,
+                tx.msg_type,
+                tx.sid,
+                tx.seq,
+                &tx.data,
+                sockets,
+                cfg,
+            );
+        }
+    }
+
     fn initiate_peer_handshake(
         &mut self,
         hid: &[u8; HID_LEN],
@@ -167,6 +244,11 @@ impl ClientState {
         cfg: &Config,
         now: Instant,
     ) {
+        if let Some(ref pm) = self.probe {
+            if !pm.is_established(hid) {
+                return;
+            }
+        }
         let Some(&peer_idx) = cfg.hid_map.get(hid) else {
             return;
         };
@@ -234,7 +316,28 @@ impl ClientState {
         sockets: &[IfaceSockets],
         cfg: &Config,
     ) {
-        if !msg_type.is_handshake() {
+        if !msg_type.is_probe() {
+            if let Some(ref pm) = self.probe {
+                if !pm.is_established(hid) {
+                    let q = self.pending_probe_tx.entry(*hid).or_default();
+                    if q.len() >= MAX_PENDING_KEX_QUEUE {
+                        q.pop_front();
+                    }
+                    q.push_back(PendingTx {
+                        hid: *hid,
+                        rip: redirect_ip,
+                        rport: redirect_port,
+                        msg_type,
+                        sid: session_id,
+                        seq,
+                        data: payload.to_vec(),
+                    });
+                    return;
+                }
+            }
+        }
+
+        if !msg_type.is_control() {
             let needs_enc = cfg
                 .hid_map
                 .get(hid)
@@ -307,6 +410,14 @@ impl ClientState {
         sockets: &[IfaceSockets],
         cfg: &Config,
     ) {
+        let src_ip_override = if let Some(ref pm) = self.probe {
+            match pm.active_src_ip(hid) {
+                Some(ip) => Some(ip),
+                None => return,
+            }
+        } else {
+            None
+        };
         let Some(&peer_idx) = cfg.hid_map.get(hid) else {
             return;
         };
@@ -335,7 +446,7 @@ impl ClientState {
             payload_len: payload.len() as u16,
         };
         let tx = self.peer_tx.entry(*hid).or_default();
-        send_tunnel_packet(
+        send_tunnel_packet_with_src(
             sockets[iface_idx].tx_wire(),
             &cfg.interfaces[iface_idx],
             peer,
@@ -344,6 +455,7 @@ impl ClientState {
             payload,
             tx,
             &mut self.scratch,
+            src_ip_override,
         );
     }
 
@@ -573,9 +685,20 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
         }
     }
 
-    let mut state = ClientState::new();
+    let mut state = ClientState::new(&cfg);
     state.reconcile_forwards(&cfg, &epoll, true)?;
-    pump_crypto_handshakes(&sockets, &cfg, &mut state, Instant::now());
+    let start_now = Instant::now();
+    if state.probe.is_some() {
+        let actions = state
+            .probe
+            .as_mut()
+            .map(|pm| pm.tick(&cfg, start_now))
+            .unwrap_or_default();
+        if !actions.is_empty() {
+            state.send_probe_actions(actions, &sockets, &cfg);
+        }
+    }
+    pump_crypto_handshakes(&sockets, &cfg, &mut state, start_now);
 
     log_info!(
         "client: started on {} interface(s), {} peer(s), {} udp bind(s), {} tcp listener(s)",
@@ -589,8 +712,9 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
     let mut rx_batch = RxBatch::new(MAX_BATCH, DEFAULT_BUF_SIZE as usize);
     let mut local_buf = vec![0u8; MAX_UDP_PAYLOAD];
     let mut last_epoch = crate::rcu::current_epoch();
-    let mut last_retransmit = Instant::now();
-    let mut last_gc = Instant::now();
+    let mut last_probe_tick = start_now;
+    let mut last_retransmit = start_now;
+    let mut last_gc = start_now;
 
     while running.load(Ordering::Acquire) {
         let n = match epoll.wait(&mut events, EPOLL_TIMEOUT_MS) {
@@ -607,6 +731,13 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
         if cur_epoch != last_epoch {
             cfg = rcu_cfg.load();
             last_epoch = cur_epoch;
+            match (&mut state.probe, cfg.probe.clone()) {
+                (Some(pm), Some(pc)) => pm.update_config(pc),
+                (None, Some(pc)) => {
+                    state.probe = Some(ProbeManager::new(Mode::Client, DIR_C2S, pc))
+                }
+                (_, None) => state.probe = None,
+            }
             let _ = state.reconcile_forwards(&cfg, &epoll, false);
             pump_crypto_handshakes(&sockets, &cfg, &mut state, now);
         }
@@ -675,6 +806,20 @@ pub fn run(rcu_cfg: Arc<RcuCell<Config>>, running: Arc<AtomicBool>) -> Result<()
                     );
                 }
                 _ => {}
+            }
+        }
+
+        if state.probe.is_some()
+            && now.saturating_duration_since(last_probe_tick) >= Duration::from_millis(50)
+        {
+            last_probe_tick = now;
+            let actions = state
+                .probe
+                .as_mut()
+                .map(|pm| pm.tick(&cfg, now))
+                .unwrap_or_default();
+            if !actions.is_empty() {
+                state.send_probe_actions(actions, &sockets, &cfg);
             }
         }
 
@@ -988,13 +1133,13 @@ fn handle_wire_frame(
         now,
     );
 
-    let (peer_idx, hdr, wire_payload) = match outcome {
+    let (peer_idx, src_ip, hdr, wire_payload) = match outcome {
         DecodeOutcome::Matched {
             peer_idx,
-            src_ip: _,
+            src_ip,
             header,
             payload,
-        } => (peer_idx, header, payload.to_vec()),
+        } => (peer_idx, src_ip, header, payload.to_vec()),
         DecodeOutcome::Ignored => return,
         DecodeOutcome::DroppedFilter => {
             metrics::global()
@@ -1019,15 +1164,43 @@ fn handle_wire_frame(
     let payload_owned = {
         let tx = state.peer_tx.entry(hdr.hid).or_default();
         match decrypt_if_needed(policy, &hdr, &wire_payload, tx, now) {
-            DecryptResult::Plaintext => wire_payload,
-            DecryptResult::Decrypted(pt) => pt,
+            DecryptResult::Plaintext => {
+                if let Some(ref mut pm) = state.probe {
+                    pm.on_data_rx(&hdr.hid, src_ip, now);
+                }
+                wire_payload
+            }
+            DecryptResult::Decrypted(pt) => {
+                if let Some(ref mut pm) = state.probe {
+                    pm.on_data_rx(&hdr.hid, src_ip, now);
+                }
+                pt
+            }
             DecryptResult::Probe => {
-                metrics::global()
-                    .drop_filter
-                    .fetch_add(1, Ordering::Relaxed);
+                if state.probe.is_some() {
+                    let probe_out = state
+                        .probe
+                        .as_mut()
+                        .map(|pm| pm.on_probe_rx(peer_idx, src_ip, &hdr, &wire_payload, cfg, now))
+                        .unwrap_or_default();
+                    if !probe_out.actions.is_empty() {
+                        state.send_probe_actions(probe_out.actions, sockets, cfg);
+                    }
+                    if probe_out.newly_established {
+                        pump_crypto_handshakes(sockets, cfg, state, now);
+                        state.flush_pending_probe(&hdr.hid, sockets, cfg);
+                    }
+                } else {
+                    metrics::global()
+                        .drop_filter
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return;
             }
             DecryptResult::Handshake => {
+                if let Some(ref mut pm) = state.probe {
+                    pm.on_data_rx(&hdr.hid, src_ip, now);
+                }
                 match hdr.msg_type {
                     MsgType::KeyResp => {
                         if let Some(chosen) =
@@ -1288,6 +1461,11 @@ fn pump_crypto_handshakes(
         let Ok(hid) = <[u8; HID_LEN]>::try_from(peer.hid.as_bytes()) else {
             continue;
         };
+        if let Some(ref pm) = state.probe {
+            if !pm.is_established(&hid) {
+                continue;
+            }
+        }
         let rekey_interval = Duration::from_secs(rule.encryption.rekey_interval_secs);
         let should_send = match state.peer_tx.get(&hid) {
             None => true,
