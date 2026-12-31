@@ -80,6 +80,10 @@ pub enum MsgType {
     KeyInit = 8,
     KeyResp = 9,
     KeyReset = 10,
+    ProbeReq = 11,
+    ProbeResp = 12,
+    ProbeAck = 13,
+    ProbeCtrl = 14,
 }
 
 impl MsgType {
@@ -95,6 +99,10 @@ impl MsgType {
             8 => Some(Self::KeyInit),
             9 => Some(Self::KeyResp),
             10 => Some(Self::KeyReset),
+            11 => Some(Self::ProbeReq),
+            12 => Some(Self::ProbeResp),
+            13 => Some(Self::ProbeAck),
+            14 => Some(Self::ProbeCtrl),
             _ => None,
         }
     }
@@ -102,6 +110,19 @@ impl MsgType {
     #[inline]
     pub fn is_handshake(self) -> bool {
         matches!(self, Self::KeyInit | Self::KeyResp | Self::KeyReset)
+    }
+
+    #[inline]
+    pub fn is_probe(self) -> bool {
+        matches!(
+            self,
+            Self::ProbeReq | Self::ProbeResp | Self::ProbeAck | Self::ProbeCtrl
+        )
+    }
+
+    #[inline]
+    pub fn is_control(self) -> bool {
+        self.is_handshake() || self.is_probe()
     }
 }
 
@@ -490,10 +511,27 @@ pub fn send_tunnel_packet(
     tx: &mut PeerTxState,
     scratch: &mut WireScratch,
 ) -> bool {
+    send_tunnel_packet_with_src(sock, iface, peer, policy, hdr, payload, tx, scratch, None)
+}
+
+/// Same as `send_tunnel_packet`, with an optional explicit outer IPv4 source
+/// address override (host byte order) used by `--probe` white-IP routing.
+#[allow(clippy::too_many_arguments)]
+pub fn send_tunnel_packet_with_src(
+    sock: &RawSocket,
+    iface: &Interface,
+    peer: &Peer,
+    policy: Option<&FirewallRule>,
+    hdr: &TunnelHeader,
+    payload: &[u8],
+    tx: &mut PeerTxState,
+    scratch: &mut WireScratch,
+    src_ip_override: Option<u32>,
+) -> bool {
     let mut wire_hdr = *hdr;
     let enc_enabled = policy.is_some_and(|r| r.encryption.enabled);
 
-    let wire_payload: &[u8] = if enc_enabled && !wire_hdr.msg_type.is_handshake() {
+    let wire_payload: &[u8] = if enc_enabled && !wire_hdr.msg_type.is_control() {
         let Some(active_cipher) = tx.crypto.active.as_ref().map(|k| k.cipher) else {
             return false;
         };
@@ -525,9 +563,13 @@ pub fn send_tunnel_packet(
     let inner_len = append_optional_padding(&mut scratch.inner, encoded_len, out_proto);
     let inner = &scratch.inner[..inner_len];
 
-    let src_ip = policy
-        .map(|r| r.outgoing_pool.next_src_ip())
+    let src_ip = src_ip_override
         .filter(|&ip| ip != 0)
+        .or_else(|| {
+            policy
+                .map(|r| r.outgoing_pool.next_src_ip())
+                .filter(|&ip| ip != 0)
+        })
         .or_else(|| (iface.outgoing_ip != 0).then_some(iface.outgoing_ip))
         .unwrap_or_else(|| u32::from(Ipv4Addr::LOCALHOST));
     let dst_ip = ipv4_be_to_host(peer.addr_be);
@@ -842,6 +884,8 @@ pub fn send_tunnel_packet(
 pub enum DecodeOutcome<'a> {
     Matched {
         peer_idx: usize,
+        /// Outer IPv4 source address in host byte order (`u32::from(Ipv4Addr)`).
+        src_ip: u32,
         header: TunnelHeader,
         payload: &'a [u8],
     },
@@ -1078,7 +1122,7 @@ fn try_extract_tcp<'a>(
 
 /// Decode an inbound L2 Ethernet frame from an `AF_PACKET` socket across all 9
 /// supported outer protocols, reassembling IPv4 fragments if needed and enforcing
-/// peer HID and incoming policy checks.
+/// peer HID and incoming policy checks (including multi-protocol incoming lists).
 pub fn decode_wire_frame<'a>(
     frame: &'a [u8],
     expected_dir: u8,
@@ -1310,6 +1354,7 @@ pub fn decode_wire_frame<'a>(
 
     DecodeOutcome::Matched {
         peer_idx,
+        src_ip,
         header,
         payload,
     }
@@ -1319,6 +1364,7 @@ pub enum DecryptResult {
     Plaintext,
     Decrypted(Vec<u8>),
     Handshake,
+    Probe,
     DropFilter,
     KeyMismatch,
 }
@@ -1333,6 +1379,9 @@ pub fn decrypt_if_needed(
 ) -> DecryptResult {
     if header.msg_type.is_handshake() {
         return DecryptResult::Handshake;
+    }
+    if header.msg_type.is_probe() {
+        return DecryptResult::Probe;
     }
 
     let enc_enabled = policy.is_some_and(|r| r.encryption.enabled);

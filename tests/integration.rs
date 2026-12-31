@@ -311,10 +311,12 @@ fn test_tunnel_wire_encode_fragment_and_decode_all_nine_protocols() {
             ) {
                 DecodeOutcome::Matched {
                     peer_idx,
+                    src_ip: decoded_src,
                     header,
                     payload: pl,
                 } => {
                     assert_eq!(peer_idx, expected_peer);
+                    assert_eq!(decoded_src, src_ip);
                     assert_eq!(header, expected_hdr);
                     assert_eq!(pl, payload.as_slice());
                     matched = true;

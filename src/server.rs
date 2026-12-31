@@ -354,6 +354,7 @@ fn handle_wire_frame(
     let (peer_idx, hdr, wire_payload) = match outcome {
         DecodeOutcome::Matched {
             peer_idx,
+            src_ip: _,
             header,
             payload,
         } => (peer_idx, header, payload.to_vec()),
@@ -383,6 +384,12 @@ fn handle_wire_frame(
         match decrypt_if_needed(policy, &hdr, &wire_payload, tx, now) {
             DecryptResult::Plaintext => wire_payload,
             DecryptResult::Decrypted(pt) => pt,
+            DecryptResult::Probe => {
+                metrics::global()
+                    .drop_filter
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             DecryptResult::Handshake => {
                 if hdr.msg_type == MsgType::KeyInit {
                     let allowed = policy
@@ -487,7 +494,14 @@ fn handle_wire_frame(
                 state.remove_tcp(tok_id, epoll);
             }
         }
-        MsgType::TcpOpenAck | MsgType::KeyInit | MsgType::KeyResp | MsgType::KeyReset => {}
+        MsgType::TcpOpenAck
+        | MsgType::KeyInit
+        | MsgType::KeyResp
+        | MsgType::KeyReset
+        | MsgType::ProbeReq
+        | MsgType::ProbeResp
+        | MsgType::ProbeAck
+        | MsgType::ProbeCtrl => {}
     }
 }
 

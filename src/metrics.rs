@@ -46,6 +46,12 @@ pub struct Metrics {
     pub reloads_hot: AtomicU64,
     pub reloads_hard: AtomicU64,
 
+    // Probe control channel
+    pub probe_tx: AtomicU64,
+    pub probe_rx: AtomicU64,
+    pub probe_failovers: AtomicU64,
+    pub probe_drop_sig: AtomicU64,
+
     // Start time as UNIX nanos (kept for legacy callers; snapshot uses monotonic START_INSTANT)
     pub uptime_start_ns: AtomicU64,
 }
@@ -85,6 +91,10 @@ impl Metrics {
             sendto_calls: zero!(),
             reloads_hot: zero!(),
             reloads_hard: zero!(),
+            probe_tx: zero!(),
+            probe_rx: zero!(),
+            probe_failovers: zero!(),
+            probe_drop_sig: zero!(),
             uptime_start_ns: AtomicU64::new(0),
         }
     }
@@ -131,6 +141,10 @@ impl Metrics {
             sendto_calls: load(&self.sendto_calls),
             reloads_hot: load(&self.reloads_hot),
             reloads_hard: load(&self.reloads_hard),
+            probe_tx: load(&self.probe_tx),
+            probe_rx: load(&self.probe_rx),
+            probe_failovers: load(&self.probe_failovers),
+            probe_drop_sig: load(&self.probe_drop_sig),
             uptime_ns: START_INSTANT
                 .get()
                 .map(|t| t.elapsed().as_nanos() as u64)
@@ -214,6 +228,10 @@ pub struct Snapshot {
     pub sendto_calls: u64,
     pub reloads_hot: u64,
     pub reloads_hard: u64,
+    pub probe_tx: u64,
+    pub probe_rx: u64,
+    pub probe_failovers: u64,
+    pub probe_drop_sig: u64,
     pub uptime_ns: u64,
     pub log_emitted: u64,
     pub log_dropped: u64,
@@ -254,6 +272,10 @@ impl Snapshot {
         out.push_str(&gauge!(sendmmsg_calls));
         out.push_str(&gauge!(reloads_hot));
         out.push_str(&gauge!(reloads_hard));
+        out.push_str(&gauge!(probe_tx));
+        out.push_str(&gauge!(probe_rx));
+        out.push_str(&gauge!(probe_failovers));
+        out.push_str(&gauge!(probe_drop_sig));
         out.push_str(&gauge!(log_emitted));
         out.push_str(&gauge!(log_dropped));
         out
