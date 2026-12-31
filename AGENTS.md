@@ -7,10 +7,12 @@
 - `src/lib.rs` — library root exporting all core modules.
 - `src/main.rs` — thin CLI entrypoint (`run`, `list-ifaces`, `gen-hid`, `check-config`, `status`, `reload`, `loglevel`, `fastpath-info`), signal handling, hot-reload watcher, and periodic `metrics::Reporter`.
 - `src/config.rs` — JSON config parsing, interface probing (`ioctl`), CIDR/source-pool logic, and validation.
-- `src/server.rs` / `src/client.rs` — level-triggered epoll loops, dual-NIC `incoming`/`outgoing` socket pairs, `recvmmsg` batching, and zero-alloc HID forwarding.
+- `src/server.rs` / `src/client.rs` — level-triggered epoll loops, dual-NIC `incoming`/`outgoing` socket pairs, `recvmmsg` batching, and bidirectional UDP/TCP/both port forwarding.
+- `src/tunnel.rs` — shared tunnel wire header, 9-protocol L3-routable outer encapsulation/decapsulation (`udp`/`tcp`/`icmp`/`gre`/`ipip`/`esp`/`tls`/`quic`/`dns`), bounded IPv4 fragment reassembly, non-blocking socket helpers, and ordered reliable TCP stream state.
+- `src/crypto.rs` — optional lightweight cipher suites (`chacha20-poly1305`, `aes-128-gcm`, `ascon-128a`, `chacha20`), automatic X25519 key negotiation, 64-packet sliding anti-replay window, and periodic rekeying.
 - `src/raw_socket.rs` — `AF_PACKET` / `SOCK_RAW` wrapper, `PACKET_IGNORE_OUTGOING` + `sll_pkttype` self-echo filtering, BPF EtherType filter, and reusable `RxBatch`/`TxBatch`.
 - `src/epoll.rs` — RAII `OwnedFd` wrapper around Linux `epoll(7)`.
-- `src/packet.rs` — Ethernet/IPv4/TCP/UDP/ICMP builders, RFC 1071/768 checksums, and MTU-aware IPv4 fragmentation.
+- `src/packet.rs` — Ethernet/IPv4/TCP/UDP/ICMP/GRE/IPIP/ESP/TLS/QUIC/DNS builders & parsers, RFC 1071/768 checksums, configurable header options, and MTU-aware IPv4 fragmentation.
 - `src/pool.rs` — lock-free fixed-size slab buffer pool backed by `crossbeam_channel::bounded`.
 - `src/rcu.rs` — zero-`unsafe` `RwLock<Arc<T>>` + monotonic generation epoch for hot config reload.
 - `src/logger.rs` — async ring-buffer structured logger (`text`/`json`), `0o600` + `O_NOFOLLOW` file rotation, and clean `LogMsg::Shutdown` termination.

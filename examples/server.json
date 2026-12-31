@@ -1,5 +1,5 @@
 {
-  "_comment": "evasion \u2014 server-side example config",
+  "_comment": "evasion — server-side example config",
   "logger": {
     "level": "info",
     "driver": "console+file",
@@ -30,25 +30,29 @@
     {
       "hid": "servernode",
       "address": "10.0.0.2",
-      "rule": "default",
+      "policy": "default",
       "interface": "wan"
     },
     {
       "hid": "clientnd02",
       "address": "10.0.0.3",
-      "rule": "strict",
-      "interface": "wan",
-      "forwards": [
-        {
-          "bind": "10.0.0.1:9000",
-          "redirect": "192.168.1.100:9000"
-        }
-      ]
+      "policy": "strict",
+      "interface": "wan"
     }
   ],
   "policy": [
     {
       "tag": "default",
+      "encryption": {
+        "enabled": false,
+        "ciphers": [
+          "chacha20-poly1305",
+          "aes-128-gcm",
+          "ascon-128a",
+          "chacha20"
+        ],
+        "rekey_interval_secs": 3600
+      },
       "outgoing": {
         "source": {
           "subnets": [
@@ -59,7 +63,10 @@
         },
         "protocol": {
           "name": "udp",
-          "options": {}
+          "options": {
+            "ttl": "48-128",
+            "ip_id": "random"
+          }
         }
       },
       "incoming": {
@@ -76,6 +83,15 @@
     },
     {
       "tag": "strict",
+      "encryption": {
+        "enabled": true,
+        "ciphers": [
+          "chacha20-poly1305",
+          "aes-128-gcm",
+          "ascon-128a"
+        ],
+        "rekey_interval_secs": 1800
+      },
       "outgoing": {
         "source": {
           "subnets": [
@@ -86,10 +102,15 @@
           "exclude_multicast": true
         },
         "protocol": {
-          "name": "tcp",
+          "name": "tls",
           "options": {
             "flags": "psh+ack",
-            "tcp_seq": "random"
+            "tcp_seq": "random",
+            "window": "16384-65535",
+            "tcp_timestamps": true,
+            "tls_version": "1.3",
+            "ttl": "56-64",
+            "df": true
           }
         }
       },
@@ -100,7 +121,7 @@
           ]
         },
         "protocol": {
-          "name": "tcp",
+          "name": "tls",
           "options": {
             "flags": "psh+ack"
           }

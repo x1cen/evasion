@@ -14,12 +14,14 @@ policy-based filtering, and hot config reload — all without stopping traffic.
 ## Features
 
 - **L2 raw sockets** — `AF_PACKET` (`recvmmsg` batching, `PACKET_OUTGOING` self-echo filtering), dual-NIC `incoming`/`outgoing` support
+- **Bidirectional port forwarding** — client-side `forwards` (`bind` → `redirect`) supporting `udp` (default), `tcp` (reliable ordered stream), and `both`
 - **Multi-peer routing** — O(1) `[u8; 10]` HID-based dispatch
-- **Packet crafting & fragmentation** — Ethernet / IP / TCP / UDP / ICMP builders + MTU-aware fragmentation *(building blocks in `src/packet.rs`, scheduled for dataplane v2)*
-- **Policy & source pools** — CIDR source pools with exclusions/deduplication and per-tag rules *(parsed/validated in `src/config.rs`, scheduled for dataplane v2)*
+- **Packet crafting & fragmentation** — 9 Internet-routable outer protocols (`udp`, `tcp`, `icmp`, `gre`, `ipip`, `esp`, `tls`, `quic`, `dns`) with configurable IPv4/L4 header options, random padding, and MTU-aware IPv4 fragmentation & reassembly
+- **Optional negotiated encryption** — disabled by default; when enabled per policy, client and server automatically negotiate session keys via X25519 with lightweight ciphers (`chacha20-poly1305`, `aes-128-gcm`, `ascon-128a`, `chacha20`) and periodic rekeying
+- **Policy & source pools** — CIDR source pools with exclusions/deduplication and per-tag `policy` rules applied on wire TX/RX
 - **Lock-free memory pool** — fixed-size slab buffer recycling via `crossbeam-channel`
 - **Async ring logger** — bounded MPSC channel, batched flushes, `0600` + `O_NOFOLLOW` file rotation
-- **Hot reload** — `SIGHUP` or `POST /reload` swaps config & API token atomically, zero downtime
+- **Hot reload** — `SIGHUP` or `POST /reload` swaps config, forwarders & API token atomically, zero downtime
 - **Management API** — HTTP/1.1 on loopback, Bearer token, `/status`, `/metrics`, `/metrics/json`, `/reload`, `/loglevel`
 - **AF_XDP stub** — opt-in `xdp` feature flag *(compile-time stub; not yet wired to libbpf)*
 
@@ -192,7 +194,7 @@ See [`examples/`](examples/) for annotated server and client configs.
 | Key | Description |
 |-----|-------------|
 | `interfaces` | Network interfaces (`incoming`, `outgoing`, `gateway_mac`, `fragment_size`) |
-| `peers` | Remote peers with 10-char ASCII `hid`, `address`, `rule`, `interface`, `forwards` |
+| `peers` | Remote peers with 10-char ASCII `hid`, `address`, `policy`, `interface`, and client-side `forwards` (`bind`, `redirect`, `protocol`: `udp`\|`tcp`\|`both`) |
 | `policy` | Named rules with `outgoing` / `incoming` source CIDR pools and protocol options |
 | `logger` | Log level, driver, file, format, rotation, async mode |
 | `api` | Management HTTP server settings (`enabled`, `address`, `port`, `token`) |
@@ -251,7 +253,7 @@ See [`examples/`](examples/) for annotated server and client configs.
 ]
 ```
 
-A peer references a rule via its `rule` field. Policy rules are validated at load/reload time (see `examples/server.json` for TCP flag and sequence options).
+A peer references a policy via its `policy` field (legacy `rule` is also accepted as an alias). Policy rules are validated at load/reload time and enforced on wire TX/RX (see `examples/server.json` for TCP flag and sequence options).
 
 ---
 

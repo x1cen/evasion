@@ -1,5 +1,5 @@
 {
-  "_comment": "evasion \u2014 client-side example config",
+  "_comment": "evasion — client-side example config",
   "logger": {
     "level": "info",
     "driver": "console",
@@ -14,8 +14,8 @@
   },
   "interfaces": [
     {
-      "tag": "lan",
-      "incoming": "eth1",
+      "tag": "wan",
+      "incoming": "eth0",
       "outgoing": "eth0",
       "gateway_mac": "11:22:33:44:55:66",
       "fragment_size": 1400
@@ -25,13 +25,40 @@
     {
       "hid": "servernode",
       "address": "198.51.100.1",
-      "rule": "default",
-      "interface": "lan"
+      "policy": "default",
+      "interface": "wan",
+      "forwards": [
+        {
+          "bind": "0.0.0.0:9000",
+          "redirect": "192.168.1.100:9000",
+          "protocol": "udp"
+        },
+        {
+          "bind": "0.0.0.0:8443",
+          "redirect": "192.168.1.100:443",
+          "protocol": "tcp"
+        },
+        {
+          "bind": "0.0.0.0:5353",
+          "redirect": "192.168.1.100:53",
+          "protocol": "both"
+        }
+      ]
     }
   ],
   "policy": [
     {
       "tag": "default",
+      "encryption": {
+        "enabled": false,
+        "ciphers": [
+          "chacha20-poly1305",
+          "aes-128-gcm",
+          "ascon-128a",
+          "chacha20"
+        ],
+        "rekey_interval_secs": 3600
+      },
       "outgoing": {
         "source": {
           "subnets": [
@@ -41,7 +68,12 @@
         },
         "protocol": {
           "name": "udp",
-          "options": {}
+          "options": {
+            "ttl": "48-128",
+            "ip_id": "random",
+            "pad_min": 0,
+            "pad_max": 32
+          }
         }
       },
       "incoming": {
