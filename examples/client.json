@@ -17,7 +17,7 @@
       "tag": "wan",
       "incoming": "eth0",
       "outgoing": "eth0",
-      "gateway_mac": "11:22:33:44:55:66",
+      "gateway_mac": "02:11:22:33:44:55",
       "fragment_size": 1400
     }
   ],

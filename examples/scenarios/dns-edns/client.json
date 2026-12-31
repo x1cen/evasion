@@ -1,0 +1,85 @@
+{
+  "_comment": "Ready-to-use CLIENT config: Asymmetric DNS EDNS0 framing (UDP/53 queries client->server, responses server->client) with zero-tag ChaCha20 stream encryption",
+  "logger": {
+    "level": "info",
+    "driver": "console",
+    "format": "text",
+    "async": true
+  },
+  "api": {
+    "enabled": true,
+    "address": "127.0.0.1",
+    "port": 8081,
+    "token": "CHANGE_ME_STRONG_SECRET_TOKEN"
+  },
+  "interfaces": [
+    {
+      "tag": "wan",
+      "incoming": "eth0",
+      "outgoing": "eth0",
+      "gateway_mac": "02:11:22:33:44:55",
+      "fragment_size": 1200
+    }
+  ],
+  "peers": [
+    {
+      "hid": "dnstun0001",
+      "address": "198.51.100.10",
+      "policy": "dns_edns",
+      "interface": "wan",
+      "forwards": [
+        {
+          "bind": "127.0.0.1:1080",
+          "redirect": "127.0.0.1:1080",
+          "protocol": "tcp"
+        }
+      ]
+    }
+  ],
+  "policy": [
+    {
+      "tag": "dns_edns",
+      "encryption": {
+        "enabled": true,
+        "cipher": "chacha20",
+        "rekey_interval_secs": 3600
+      },
+      "outgoing": {
+        "source": {
+          "subnets": [
+            "198.51.100.0/24"
+          ],
+          "ports": {
+            "dst": [
+              53
+            ]
+          },
+          "strategy": "round_robin"
+        },
+        "protocol": {
+          "name": "dns",
+          "options": {
+            "dns_domain": "cdn.example.net",
+            "dns_qtype": 16,
+            "dns_mode": "query",
+            "ttl": "48-64",
+            "ip_id": "random"
+          }
+        }
+      },
+      "incoming": {
+        "source": {
+          "subnets": [
+            "0.0.0.0/0"
+          ]
+        },
+        "protocol": {
+          "name": "dns",
+          "options": {
+            "dns_mode": "response"
+          }
+        }
+      }
+    }
+  ]
+}

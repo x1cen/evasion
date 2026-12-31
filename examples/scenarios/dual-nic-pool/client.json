@@ -1,0 +1,89 @@
+{
+  "_comment": "Ready-to-use CLIENT config: Dual-NIC asymmetric routing (RX on eth0, TX on eth1) with multi-CIDR randomized source pool and ICMP/UDP outer encapsulation",
+  "logger": {
+    "level": "info",
+    "driver": "console",
+    "format": "text",
+    "async": true
+  },
+  "api": {
+    "enabled": true,
+    "address": "127.0.0.1",
+    "port": 8081,
+    "token": "CHANGE_ME_STRONG_SECRET_TOKEN"
+  },
+  "interfaces": [
+    {
+      "_comment": "Receive frames on eth0, inject outgoing frames on eth1 toward eth1's next-hop gateway",
+      "tag": "asym_wan",
+      "incoming": "eth0",
+      "outgoing": "eth1",
+      "gateway_mac": "02:11:22:33:44:55",
+      "fragment_size": 1400
+    }
+  ],
+  "peers": [
+    {
+      "hid": "dualnic001",
+      "address": "198.51.100.10",
+      "policy": "asym_pool",
+      "interface": "asym_wan",
+      "forwards": [
+        {
+          "bind": "0.0.0.0:51820",
+          "redirect": "127.0.0.1:51820",
+          "protocol": "udp"
+        },
+        {
+          "bind": "127.0.0.1:1080",
+          "redirect": "127.0.0.1:1080",
+          "protocol": "tcp"
+        }
+      ]
+    }
+  ],
+  "policy": [
+    {
+      "tag": "asym_pool",
+      "encryption": {
+        "enabled": false
+      },
+      "outgoing": {
+        "source": {
+          "subnets": [
+            "198.51.100.0/25",
+            "198.51.100.128/25"
+          ],
+          "ip_strategy": "random",
+          "port_strategy": "random",
+          "deduplicate": true,
+          "exclude_private": true,
+          "exclude_reserved": true,
+          "exclude_multicast": true
+        },
+        "protocol": {
+          "name": "icmp",
+          "options": {
+            "icmp_type": 8,
+            "icmp_code": 0,
+            "icmp_id": "random",
+            "icmp_seq": "sequential",
+            "ttl": "48-128",
+            "ip_id": "random"
+          }
+        }
+      },
+      "incoming": {
+        "source": {
+          "subnets": [
+            "0.0.0.0/0"
+          ]
+        },
+        "protocol": {
+          "name": "udp",
+          "options": {}
+        }
+      }
+    }
+  ]
+}

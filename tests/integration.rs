@@ -55,6 +55,94 @@ fn test_example_configs_deserialize_and_match_roles() {
     assert!(protos.contains(&"tcp".to_string()));
     assert!(protos.contains(&"both".to_string()));
     assert!(!cli.policy.unwrap_or_default().is_empty());
+
+    // Strictly validate all starter & ready-to-use scenario pairs offline.
+    let pairs: &[(&str, &str)] = &[
+        ("examples/client.json", "examples/server.json"),
+        (
+            "examples/scenarios/wireguard-quic/client.json",
+            "examples/scenarios/wireguard-quic/server.json",
+        ),
+        (
+            "examples/scenarios/socks5-tls/client.json",
+            "examples/scenarios/socks5-tls/server.json",
+        ),
+        (
+            "examples/scenarios/site-to-site-gre/client.json",
+            "examples/scenarios/site-to-site-gre/server.json",
+        ),
+        (
+            "examples/scenarios/esp-aes-gcm/client.json",
+            "examples/scenarios/esp-aes-gcm/server.json",
+        ),
+        (
+            "examples/scenarios/dns-edns/client.json",
+            "examples/scenarios/dns-edns/server.json",
+        ),
+        (
+            "examples/scenarios/dual-nic-pool/client.json",
+            "examples/scenarios/dual-nic-pool/server.json",
+        ),
+    ];
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for &(cli_rel, srv_rel) in pairs {
+        let (cli_cfg, cli_rep) = config::validate_file(&root.join(cli_rel), Mode::Client, false);
+        assert!(
+            !cli_rep.has_errors(),
+            "{} failed validation:\n{}",
+            cli_rel,
+            cli_rep.format_human()
+        );
+        for w in cli_rep.warnings() {
+            assert_eq!(
+                w.path,
+                "api.token",
+                "{} has unexpected warning:\n{}",
+                cli_rel,
+                cli_rep.format_human()
+            );
+        }
+        let cli_cfg = cli_cfg.expect("valid client cfg");
+        assert!(
+            cli_cfg.peers.iter().any(|p| !p.forwards.is_empty()),
+            "{} must define at least one forward",
+            cli_rel
+        );
+
+        let (srv_cfg, srv_rep) = config::validate_file(&root.join(srv_rel), Mode::Server, false);
+        assert!(
+            !srv_rep.has_errors(),
+            "{} failed validation:\n{}",
+            srv_rel,
+            srv_rep.format_human()
+        );
+        for w in srv_rep.warnings() {
+            assert_eq!(
+                w.path,
+                "api.token",
+                "{} has unexpected warning:\n{}",
+                srv_rel,
+                srv_rep.format_human()
+            );
+        }
+        let srv_cfg = srv_cfg.expect("valid server cfg");
+        assert!(
+            srv_cfg.peers.iter().all(|p| p.forwards.is_empty()),
+            "{} must not define forwards",
+            srv_rel
+        );
+
+        // Client's first peer HID must exist on its paired server config
+        let cli_hid = &cli_cfg.peers[0].hid;
+        assert!(
+            srv_cfg.find_peer_by_hid(cli_hid).is_some(),
+            "client {} HID '{}' missing in paired server {}",
+            cli_rel,
+            cli_hid,
+            srv_rel
+        );
+    }
 }
 
 #[test]

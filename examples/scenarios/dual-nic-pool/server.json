@@ -1,0 +1,75 @@
+{
+  "_comment": "Ready-to-use SERVER config: Dual-NIC asymmetric routing (RX on eth0, TX on eth1) accepting ICMP from client and replying over UDP",
+  "logger": {
+    "level": "info",
+    "driver": "console",
+    "format": "text",
+    "async": true
+  },
+  "api": {
+    "enabled": true,
+    "address": "127.0.0.1",
+    "port": 8080,
+    "token": "CHANGE_ME_STRONG_SECRET_TOKEN"
+  },
+  "interfaces": [
+    {
+      "tag": "asym_wan",
+      "incoming": "eth0",
+      "outgoing": "eth1",
+      "gateway_mac": "02:aa:bb:cc:dd:ee",
+      "fragment_size": 1400
+    }
+  ],
+  "peers": [
+    {
+      "hid": "dualnic001",
+      "address": "203.0.113.20",
+      "policy": "asym_pool",
+      "interface": "asym_wan"
+    }
+  ],
+  "policy": [
+    {
+      "tag": "asym_pool",
+      "encryption": {
+        "enabled": false
+      },
+      "outgoing": {
+        "source": {
+          "subnets": [
+            "203.0.113.0/24"
+          ],
+          "ports": {
+            "dst": [
+              4500
+            ]
+          },
+          "ip_strategy": "random",
+          "deduplicate": true,
+          "exclude_private": true,
+          "exclude_reserved": true,
+          "exclude_multicast": true
+        },
+        "protocol": {
+          "name": "udp",
+          "options": {
+            "ttl": "48-128",
+            "ip_id": "random"
+          }
+        }
+      },
+      "incoming": {
+        "source": {
+          "subnets": [
+            "0.0.0.0/0"
+          ]
+        },
+        "protocol": {
+          "name": "icmp",
+          "options": {}
+        }
+      }
+    }
+  ]
+}
