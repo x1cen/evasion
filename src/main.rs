@@ -339,7 +339,10 @@ fn cmd_check_config(path: &str, mode: &CliMode, offline: bool, strict: bool) {
             };
             println!(
                 "  policy '{}': out={} in={} encryption={}",
-                rule.tag, rule.outgoing_proto.mode, rule.incoming_proto.mode, enc
+                rule.tag,
+                rule.outgoing_proto.mode,
+                rule.incoming_modes_summary(),
+                enc
             );
         }
         for peer in &cfg.peers {

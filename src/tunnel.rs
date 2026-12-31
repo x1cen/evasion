@@ -891,6 +891,43 @@ struct UnwrappedMeta<'a> {
     quic_dcid: Option<&'a [u8]>,
 }
 
+impl<'a> UnwrappedMeta<'a> {
+    fn matches_incoming_proto(&self, inc: &Protocol) -> bool {
+        if !self.detected.matches_mode(&inc.mode) {
+            return false;
+        }
+        if matches!(self.detected, DetectedProto::Tcp | DetectedProto::Tls) && !inc.flags.is_empty()
+        {
+            let required = parse_tcp_flags(&inc.flags);
+            if (self.tcp_flags & required) != required {
+                return false;
+            }
+        }
+        if self.detected == DetectedProto::Gre {
+            if let Some(expected_key) = inc.gre_key {
+                if self.gre_key != Some(expected_key) {
+                    return false;
+                }
+            }
+        }
+        if self.detected == DetectedProto::Esp {
+            if let Some(expected_spi) = inc.esp_spi {
+                if self.esp_spi != Some(expected_spi) {
+                    return false;
+                }
+            }
+        }
+        if self.detected == DetectedProto::Quic {
+            if let Some(ref expected_dcid) = inc.quic_dcid {
+                if self.quic_dcid != Some(expected_dcid.as_slice()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 fn try_extract_udp<'a>(
     udp_payload: &'a [u8],
     sp: u16,
@@ -940,7 +977,7 @@ fn try_extract_udp<'a>(
     }
 
     // 3. QUIC Short Header framing (try default DCID length 8 + any configured policy DCID lengths)
-    let mut tried = [0usize; 8];
+    let mut tried = [0usize; 16];
     let mut tried_n = 0usize;
     let mut try_len = |dcid_len: usize| -> Option<(UnwrappedMeta<'a>, TunnelHeader, &'a [u8])> {
         if tried[..tried_n].contains(&dcid_len) {
@@ -974,8 +1011,10 @@ fn try_extract_udp<'a>(
         return Some(found);
     }
     for rule in &cfg.policy {
-        if let Some(found) = try_len(rule.incoming_proto.quic_dcid_len) {
-            return Some(found);
+        for inc in &rule.incoming_protos {
+            if let Some(found) = try_len(inc.quic_dcid_len) {
+                return Some(found);
+            }
         }
         if let Some(found) = try_len(rule.outgoing_proto.quic_dcid_len) {
             return Some(found);
@@ -1255,38 +1294,13 @@ pub fn decode_wire_frame<'a>(
     // Enforce incoming policy rules if configured on peer.
     if peer.policy_index >= 0 {
         if let Some(rule) = cfg.policy.get(peer.policy_index as usize) {
-            let inc = &rule.incoming_proto;
-            if !meta.detected.matches_mode(&inc.mode) {
+            let proto_ok = rule.incoming_protos.is_empty()
+                || rule
+                    .incoming_protos
+                    .iter()
+                    .any(|inc| meta.matches_incoming_proto(inc));
+            if !proto_ok {
                 return DecodeOutcome::DroppedFilter;
-            }
-            if matches!(meta.detected, DetectedProto::Tcp | DetectedProto::Tls)
-                && !inc.flags.is_empty()
-            {
-                let required = parse_tcp_flags(&inc.flags);
-                if (meta.tcp_flags & required) != required {
-                    return DecodeOutcome::DroppedFilter;
-                }
-            }
-            if meta.detected == DetectedProto::Gre {
-                if let Some(expected_key) = inc.gre_key {
-                    if meta.gre_key != Some(expected_key) {
-                        return DecodeOutcome::DroppedFilter;
-                    }
-                }
-            }
-            if meta.detected == DetectedProto::Esp {
-                if let Some(expected_spi) = inc.esp_spi {
-                    if meta.esp_spi != Some(expected_spi) {
-                        return DecodeOutcome::DroppedFilter;
-                    }
-                }
-            }
-            if meta.detected == DetectedProto::Quic {
-                if let Some(ref expected_dcid) = inc.quic_dcid {
-                    if meta.quic_dcid != Some(expected_dcid.as_slice()) {
-                        return DecodeOutcome::DroppedFilter;
-                    }
-                }
             }
             if !rule.incoming_pool.matches_host(src_ip, meta.l4_src_port) {
                 return DecodeOutcome::DroppedFilter;

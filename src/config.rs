@@ -288,10 +288,47 @@ pub struct JsonSourceConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum JsonProtocolName {
+    Single(String),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct JsonIncomingProtocolObj {
+    pub name: Option<JsonProtocolName>,
+    pub mode: Option<JsonProtocolName>,
+    pub options: Option<JsonProtocolOptions>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum JsonIncomingProtocolEntry {
+    Name(String),
+    Obj(Box<JsonIncomingProtocolObj>),
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum JsonIncomingProtocolSpec {
+    Single(JsonIncomingProtocolEntry),
+    List(Vec<JsonIncomingProtocolEntry>),
+}
+
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct JsonFirewallSide {
     pub source: Option<JsonSourceConfig>,
     pub protocol: Option<JsonProtocol>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct JsonIncomingSide {
+    pub source: Option<JsonSourceConfig>,
+    #[serde(alias = "protocols")]
+    pub protocol: Option<JsonIncomingProtocolSpec>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -301,7 +338,7 @@ pub struct JsonFirewallRule {
     pub _comment: Option<String>,
     pub tag: String,
     pub outgoing: Option<JsonFirewallSide>,
-    pub incoming: Option<JsonFirewallSide>,
+    pub incoming: Option<JsonIncomingSide>,
     pub encryption: Option<JsonEncryption>,
 }
 
@@ -674,8 +711,26 @@ pub struct FirewallRule {
     pub outgoing_pool: SourcePool,
     pub outgoing_proto: Protocol,
     pub incoming_pool: SourcePool,
-    pub incoming_proto: Protocol,
+    pub incoming_protos: Vec<Protocol>,
     pub encryption: EncryptionConfig,
+}
+
+impl FirewallRule {
+    /// Human-readable summary of allowed incoming outer protocol(s) (`"udp"` or `"[udp,tls,quic]"`).
+    pub fn incoming_modes_summary(&self) -> String {
+        if self.incoming_protos.is_empty() {
+            return "any".into();
+        }
+        if self.incoming_protos.len() == 1 {
+            return self.incoming_protos[0].mode.clone();
+        }
+        let modes: Vec<&str> = self
+            .incoming_protos
+            .iter()
+            .map(|p| p.mode.as_str())
+            .collect();
+        format!("[{}]", modes.join(","))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1547,26 +1602,22 @@ fn validate_policy_rule(
         (SourcePool::default(), Protocol::default())
     };
 
-    let (in_pool, in_proto) = if let Some(inc) = j.incoming {
+    let (in_pool, in_protos) = if let Some(inc) = j.incoming {
         let in_prefix = format!("{}.incoming", prefix);
         let pool = if let Some(src) = inc.source {
             validate_source_pool(src, &format!("{}.source", in_prefix), true, report)
         } else {
             SourcePool::default()
         };
-        let proto = validate_protocol(
-            inc.protocol,
-            true,
-            &format!("{}.protocol", in_prefix),
-            report,
-        );
-        (pool, proto)
+        let protos =
+            validate_incoming_protocols(inc.protocol, &format!("{}.protocol", in_prefix), report);
+        (pool, protos)
     } else {
         let p = Protocol {
             mode: "any".into(),
             ..Default::default()
         };
-        (SourcePool::default(), p)
+        (SourcePool::default(), vec![p])
     };
 
     let encryption = validate_encryption(j.encryption, &format!("{}.encryption", prefix), report);
@@ -1593,8 +1644,161 @@ fn validate_policy_rule(
         outgoing_pool: out_pool,
         outgoing_proto: out_proto,
         incoming_pool: in_pool,
-        incoming_proto: in_proto,
+        incoming_protos: in_protos,
         encryption,
+    }
+}
+
+fn validate_incoming_protocol_entry(
+    entry: JsonIncomingProtocolEntry,
+    prefix: &str,
+    report: &mut ValidationReport,
+    out: &mut Vec<Protocol>,
+) {
+    match entry {
+        JsonIncomingProtocolEntry::Name(name) => {
+            let p = validate_protocol(
+                Some(JsonProtocol {
+                    name: Some(name),
+                    mode: None,
+                    options: None,
+                }),
+                true,
+                prefix,
+                report,
+            );
+            out.push(p);
+        }
+        JsonIncomingProtocolEntry::Obj(obj) => {
+            let obj = *obj;
+            if obj.name.is_some() && obj.mode.is_some() {
+                report.warn(
+                    prefix,
+                    "both 'name' and legacy 'mode' are set on protocol; 'name' takes precedence",
+                    Some("use only 'name'"),
+                );
+            }
+            match obj.name.or(obj.mode) {
+                None => {
+                    let p = validate_protocol(
+                        Some(JsonProtocol {
+                            name: None,
+                            mode: None,
+                            options: obj.options,
+                        }),
+                        true,
+                        prefix,
+                        report,
+                    );
+                    out.push(p);
+                }
+                Some(JsonProtocolName::Single(single)) => {
+                    let p = validate_protocol(
+                        Some(JsonProtocol {
+                            name: Some(single),
+                            mode: None,
+                            options: obj.options,
+                        }),
+                        true,
+                        prefix,
+                        report,
+                    );
+                    out.push(p);
+                }
+                Some(JsonProtocolName::List(names)) => {
+                    if names.is_empty() {
+                        report.error(
+                            format!("{}.name", prefix),
+                            "incoming protocol name list must not be empty",
+                            Some("specify one or more protocols (e.g. [\"udp\", \"tls\", \"quic\"]) or \"any\""),
+                        );
+                        return;
+                    }
+                    for (idx, name) in names.into_iter().enumerate() {
+                        let p = validate_protocol(
+                            Some(JsonProtocol {
+                                name: Some(name),
+                                mode: None,
+                                options: obj.options.clone(),
+                            }),
+                            true,
+                            &format!("{}[{}]", prefix, idx),
+                            report,
+                        );
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_incoming_protocols(
+    spec: Option<JsonIncomingProtocolSpec>,
+    prefix: &str,
+    report: &mut ValidationReport,
+) -> Vec<Protocol> {
+    let default_any = || {
+        vec![Protocol {
+            mode: "any".into(),
+            ..Default::default()
+        }]
+    };
+    let Some(spec) = spec else {
+        return default_any();
+    };
+
+    let mut out = Vec::new();
+    match spec {
+        JsonIncomingProtocolSpec::Single(entry) => {
+            validate_incoming_protocol_entry(entry, prefix, report, &mut out);
+        }
+        JsonIncomingProtocolSpec::List(entries) => {
+            if entries.is_empty() {
+                report.error(
+                    prefix,
+                    "incoming protocol list must not be empty",
+                    Some("specify one or more protocols (e.g. [\"udp\", \"tls\", \"quic\"]) or omit protocol to accept any"),
+                );
+                return default_any();
+            }
+            for (idx, entry) in entries.into_iter().enumerate() {
+                validate_incoming_protocol_entry(
+                    entry,
+                    &format!("{}[{}]", prefix, idx),
+                    report,
+                    &mut out,
+                );
+            }
+        }
+    }
+
+    if out.len() > 1 {
+        if out.iter().any(|p| p.mode == "any") {
+            report.warn(
+                prefix,
+                "incoming protocol list contains 'any' alongside other protocols; 'any' already accepts all protocols",
+                Some("remove redundant entries or replace with a specific list of allowed protocols"),
+            );
+        }
+        let mut seen_plain: HashSet<&str> = HashSet::new();
+        for p in &out {
+            let has_selector_opts =
+                !p.flags.is_empty() || p.gre_key.is_some() || p.quic_dcid.is_some();
+            if !has_selector_opts && !seen_plain.insert(p.mode.as_str()) {
+                report.warn(
+                    prefix,
+                    format!("duplicate incoming protocol '{}' in list", p.mode),
+                    Some("remove the duplicate entry unless specifying distinct protocol options"),
+                );
+            }
+        }
+    }
+
+    if out.is_empty() {
+        default_any()
+    } else {
+        out
     }
 }
 
@@ -3333,6 +3537,15 @@ pub fn dump(cfg: &Config) {
         cfg.policy.len(),
         cfg.interfaces.len()
     );
+    for (i, rule) in cfg.policy.iter().enumerate() {
+        log_debug!(
+            "policy[{}]: tag={} out={} in={}",
+            i,
+            rule.tag,
+            rule.outgoing_proto.mode,
+            rule.incoming_modes_summary()
+        );
+    }
     for (i, iface) in cfg.interfaces.iter().enumerate() {
         log_debug!(
             "interface[{}]: tag={} in={} out={} frag={}",
@@ -3925,5 +4138,105 @@ mod tests {
             "unexpected warnings:\n{}",
             rep.format_human()
         );
+    }
+
+    #[test]
+    fn test_incoming_protocol_list_formats_and_validation() {
+        // 1. Array of strings, mixed strings + objects with per-protocol options,
+        //    protocol.name array, and plural `protocols` alias all parse cleanly.
+        let (cfg, rep) = validate_str(
+            r#"{
+                "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:00:00:00:00:01" }],
+                "policy": [
+                    {
+                        "tag": "list_str",
+                        "incoming": { "protocol": ["udp", "tls", "quic"] }
+                    },
+                    {
+                        "tag": "list_mixed",
+                        "incoming": {
+                            "protocols": [
+                                "udp",
+                                { "name": "tcp", "options": { "flags": "psh+ack" } },
+                                { "name": "quic", "options": { "quic_dcid": "0102030405060708" } }
+                            ]
+                        }
+                    },
+                    {
+                        "tag": "name_array",
+                        "incoming": {
+                            "protocol": { "name": ["tcp", "tls"], "options": { "flags": "psh+ack" } }
+                        }
+                    },
+                    {
+                        "tag": "bare_string",
+                        "incoming": { "protocol": "dns" }
+                    }
+                ],
+                "peers": [
+                    { "hid": "peer000001", "address": "198.51.100.1", "policy": "list_str", "interface": "wan" },
+                    { "hid": "peer000002", "address": "198.51.100.2", "policy": "list_mixed", "interface": "wan" },
+                    { "hid": "peer000003", "address": "198.51.100.3", "policy": "name_array", "interface": "wan" },
+                    { "hid": "peer000004", "address": "198.51.100.4", "policy": "bare_string", "interface": "wan" }
+                ]
+            }"#,
+            Mode::Server,
+            false,
+        );
+        assert!(!rep.has_errors(), "{}", rep.format_human());
+        assert_eq!(rep.warning_count(), 0, "{}", rep.format_human());
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.policy[0].incoming_modes_summary(), "[udp,tls,quic]");
+        assert_eq!(cfg.policy[1].incoming_protos.len(), 3);
+        assert_eq!(cfg.policy[1].incoming_protos[1].flags, "psh+ack");
+        assert_eq!(cfg.policy[1].incoming_protos[2].quic_dcid_len, 8);
+        assert_eq!(cfg.policy[2].incoming_modes_summary(), "[tcp,tls]");
+        assert_eq!(cfg.policy[2].incoming_protos[0].flags, "psh+ack");
+        assert_eq!(cfg.policy[2].incoming_protos[1].flags, "psh+ack");
+        assert_eq!(cfg.policy[3].incoming_modes_summary(), "dns");
+
+        // 2. Empty incoming protocol list is rejected
+        let (_, rep) = validate_str(
+            r#"{
+                "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:00:00:00:00:01" }],
+                "policy": [{ "tag": "bad", "incoming": { "protocol": [] } }],
+                "peers": [{ "hid": "peer000001", "address": "198.51.100.1", "policy": "bad", "interface": "wan" }]
+            }"#,
+            Mode::Server,
+            false,
+        );
+        assert!(rep.has_errors());
+        assert!(rep.format_human().contains("must not be empty"));
+
+        // 3. Unknown protocol or mismatched option inside list is rejected
+        let (_, rep) = validate_str(
+            r#"{
+                "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:00:00:00:00:01" }],
+                "policy": [{
+                    "tag": "bad2",
+                    "incoming": { "protocol": ["udp", "sctp", { "name": "dns", "options": { "flags": "psh" } }] }
+                }],
+                "peers": [{ "hid": "peer000001", "address": "198.51.100.1", "policy": "bad2", "interface": "wan" }]
+            }"#,
+            Mode::Server,
+            false,
+        );
+        assert!(rep.error_count() >= 2, "{}", rep.format_human());
+
+        // 4. Redundant 'any' or duplicate plain protocol emits warnings
+        let (_, rep) = validate_str(
+            r#"{
+                "interfaces": [{ "tag": "wan", "incoming": "eth0", "outgoing": "eth0", "gateway_mac": "02:00:00:00:00:01" }],
+                "policy": [{
+                    "tag": "warnp",
+                    "incoming": { "protocol": ["any", "udp", "udp"] }
+                }],
+                "peers": [{ "hid": "peer000001", "address": "198.51.100.1", "policy": "warnp", "interface": "wan" }]
+            }"#,
+            Mode::Server,
+            false,
+        );
+        assert!(!rep.has_errors(), "{}", rep.format_human());
+        assert!(rep.warning_count() >= 2, "{}", rep.format_human());
     }
 }
