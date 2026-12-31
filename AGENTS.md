@@ -5,10 +5,11 @@
 ## Module Map
 
 - `src/lib.rs` — library root exporting all core modules.
-- `src/main.rs` — thin CLI entrypoint (`run`, `list-ifaces`, `gen-hid`, `check-config`, `status`, `reload`, `loglevel`, `fastpath-info`), signal handling, hot-reload watcher, and periodic `metrics::Reporter`.
-- `src/config.rs` — JSON config parsing, interface probing (`ioctl`), CIDR/source-pool logic, and validation.
+- `src/main.rs` — thin CLI entrypoint (`run`, `list-ifaces`, `gen-hid`, `gen-signature`, `check-config`, `status`, `reload`, `loglevel`, `fastpath-info`), signal handling, hot-reload watcher, and periodic `metrics::Reporter`.
+- `src/config.rs` — JSON config parsing (including multi-protocol `incoming` lists), interface probing (`ioctl`), CIDR/source-pool logic, and validation.
 - `src/server.rs` / `src/client.rs` — level-triggered epoll loops, dual-NIC `incoming`/`outgoing` socket pairs, `recvmmsg` batching, and bidirectional UDP/TCP/both port forwarding.
 - `src/tunnel.rs` — shared tunnel wire header, 9-protocol L3-routable outer encapsulation/decapsulation (`udp`/`tcp`/`icmp`/`gre`/`ipip`/`esp`/`tls`/`quic`/`dns`), bounded IPv4 fragment reassembly, non-blocking socket helpers, and ordered reliable TCP stream state.
+- `src/probe.rs` — active white-IP probing (`--probe` + `--signature`), CIDR/IP/range file parsing, RFC 2104 HMAC-SHA256 probe authentication, low-bandwidth background backup IP discovery, and directional failover.
 - `src/crypto.rs` — optional lightweight cipher suites (`chacha20-poly1305`, `aes-128-gcm`, `ascon-128a`, `chacha20`), automatic X25519 key negotiation, 64-packet sliding anti-replay window, and periodic rekeying.
 - `src/raw_socket.rs` — `AF_PACKET` / `SOCK_RAW` wrapper, `PACKET_IGNORE_OUTGOING` + `sll_pkttype` self-echo filtering, BPF EtherType filter, and reusable `RxBatch`/`TxBatch`.
 - `src/epoll.rs` — RAII `OwnedFd` wrapper around Linux `epoll(7)`.

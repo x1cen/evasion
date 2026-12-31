@@ -18,7 +18,8 @@ policy-based filtering, and hot config reload — all without stopping traffic.
 - **Multi-peer routing** — O(1) `[u8; 10]` HID-based dispatch
 - **Packet crafting & fragmentation** — 9 Internet-routable outer protocols (`udp`, `tcp`, `icmp`, `gre`, `ipip`, `esp`, `tls`, `quic`, `dns`) with configurable IPv4/L4 header options, random padding, and MTU-aware IPv4 fragmentation & reassembly
 - **Optional negotiated encryption** — disabled by default; when enabled per policy, client and server automatically negotiate session keys via X25519 with lightweight ciphers (`chacha20-poly1305`, `aes-128-gcm`, `ascon-128a`, `chacha20`) and periodic rekeying
-- **Policy & source pools** — CIDR source pools with exclusions/deduplication and per-tag `policy` rules applied on wire TX/RX
+- **Active white-IP probing & smart failover (`--probe` + `--signature`)** — discovers reachable asymmetric source IPs from CIDR/IP/range `.txt` lists using HMAC-SHA256-authenticated probes, establishes a control link, gently discovers backup IPs in the background, and automatically fails over on directional blockage without slowing down data forwarding
+- **Policy & source pools** — CIDR source pools with exclusions/deduplication and per-tag `policy` rules supporting multi-protocol `incoming` lists applied on wire TX/RX
 - **Lock-free memory pool** — fixed-size slab buffer recycling via `crossbeam-channel`
 - **Async ring logger** — bounded MPSC channel, batched flushes, `0600` + `O_NOFOLLOW` file rotation
 - **Hot reload** — `SIGHUP` or `POST /reload` swaps config, forwarders & API token atomically, zero downtime
@@ -108,6 +109,39 @@ Uses `getrandom(2)` with a charset that excludes ambiguous characters (`0/O`, `1
 
 ---
 
+#### `gen-signature`
+Generate one or more cryptographically random hex signatures for `--probe` authentication.
+
+```bash
+evasion gen-signature              # one 64-char (256-bit) hex signature
+evasion gen-signature --count 3    # three signatures
+evasion gen-signature --bytes 24   # 48-char (192-bit) hex signature
+```
+
+```
+Options:
+  -c, --count <COUNT>  How many signatures to generate [default: 1]
+  -b, --bytes <BYTES>  Random entropy in bytes (16..=64) [default: 32]
+```
+
+Use the same signature on both client and server with `--probe`:
+
+```bash
+SIG=$(evasion gen-signature)
+
+# server
+sudo evasion run --mode server --config examples/server.json \
+  --probe server-ips.txt --signature "$SIG"
+
+# client
+sudo evasion run --mode client --config examples/client.json \
+  --probe client-ips.txt --signature "$SIG"
+```
+
+Each line in the `--probe` `.txt` file accepts single IPv4s, CIDRs (`203.0.113.0/24`), ranges (`198.51.100.10-198.51.100.50` or `198.51.100.10-50`), multiple whitespace/comma/semicolon-separated entries per line, and `#` / `//` comments. To avoid exposing the secret in `ps`, pass `--signature-file <PATH>` or set `EVASION_PROBE_SIGNATURE`.
+
+---
+
 #### `check-config`
 Validate a config file with strict schema checking (rejecting typos/unknown keys, mismatched protocol options, server-side forwards, and bind port collisions), print all errors/warnings with actionable hints, and display a config summary. Exits `0` on success, `1` on error. Does **not** start the daemon.
 
@@ -194,6 +228,9 @@ fastpath: AF_XDP fastpath compiled as stub (not yet implemented; falling back to
 | `-c, --config` | `config.json` | Path to JSON config file |
 | `-m, --mode` | — | `client` or `server` (required) |
 | `-l, --log-level` | from config | Override: `trace` `debug` `info` `warn` `error` |
+| `--probe <FILE>` | off | Enable active white-IP probing & backup failover using an IP/CIDR/range `.txt` list |
+| `--signature <SIG>` | — | Shared probe authentication secret (required with `--probe`; generated via `gen-signature`) |
+| `--signature-file <FILE>` | — | Read probe signature from file (or set `EVASION_PROBE_SIGNATURE`) |
 
 ---
 
@@ -256,16 +293,17 @@ See [`examples/`](examples/) for annotated server/client starter configs and rea
       "source": {
         "subnets": ["0.0.0.0/0"]
       },
-      "protocol": {
-        "name": "udp",
-        "options": {}
-      }
+      "protocol": [
+        { "name": "udp", "options": {} },
+        { "name": "tls", "options": { "flags": "psh+ack" } },
+        "quic"
+      ]
     }
   }
 ]
 ```
 
-A peer references a policy via its `policy` field (legacy `rule` is also accepted as an alias). Policy rules are validated at load/reload time and enforced on wire TX/RX (see `examples/server.json` for TCP flag and sequence options).
+`incoming.protocol` (or alias `incoming.protocols`) accepts a single protocol object (`{ "name": "udp" }`), a bare protocol name (`"udp"`), an array of protocol names (`["udp", "tls", "quic"]`), an array of protocol objects with per-protocol options, or `{ "name": ["tcp", "tls"], "options": { "flags": "psh+ack" } }`. A peer references a policy via its `policy` field (legacy `rule` is also accepted as an alias). Policy rules are validated at load/reload time and enforced on wire TX/RX (see `examples/server.json` for TCP flag and sequence options).
 
 ---
 
