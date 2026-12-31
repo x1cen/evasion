@@ -44,6 +44,12 @@ enum Cmd {
         config: String,
         #[arg(short, long, value_enum, default_value = "server")]
         mode: CliMode,
+        /// Validate schema, options, policies, and forwards without probing local host NICs
+        #[arg(long)]
+        offline: bool,
+        /// Treat configuration warnings as errors (non-zero exit code)
+        #[arg(long)]
+        strict: bool,
     },
     /// Show live metrics from a running evasion instance via its management API
     Status {
@@ -262,19 +268,107 @@ fn cmd_gen_hid(count: u32) {
     }
 }
 
-fn cmd_check_config(path: &str, mode: &CliMode) {
+fn cmd_check_config(path: &str, mode: &CliMode, offline: bool, strict: bool) {
     let cfg_mode = match mode {
         CliMode::Server => Mode::Server,
         CliMode::Client => Mode::Client,
     };
-    match config::load(Path::new(path), cfg_mode) {
-        Ok(cfg) => {
-            println!("config: OK");
-            config::dump(&cfg);
-        }
-        Err(e) => {
-            eprintln!("config: ERROR — {}", e);
+    let (cfg_opt, report) = config::validate_file(Path::new(path), cfg_mode, !offline);
+
+    let err_cnt = report.error_count();
+    let warn_cnt = report.warning_count();
+
+    if err_cnt > 0 {
+        eprintln!(
+            "config: INVALID ({} error{}, {} warning{})",
+            err_cnt,
+            if err_cnt == 1 { "" } else { "s" },
+            warn_cnt,
+            if warn_cnt == 1 { "" } else { "s" }
+        );
+        eprint!("{}", report.format_human());
+        std::process::exit(1);
+    }
+
+    if warn_cnt > 0 {
+        eprintln!(
+            "config: {} ({} warning{})",
+            if strict {
+                "FAILED (--strict)"
+            } else {
+                "OK with warnings"
+            },
+            warn_cnt,
+            if warn_cnt == 1 { "" } else { "s" }
+        );
+        eprint!("{}", report.format_human());
+        if strict {
             std::process::exit(1);
+        }
+    } else {
+        println!(
+            "config: OK (0 errors, 0 warnings{})",
+            if offline { ", offline mode" } else { "" }
+        );
+    }
+
+    if let Some(cfg) = cfg_opt {
+        println!(
+            "  mode={:?} interfaces={} policy={} peers={}",
+            cfg.mode,
+            cfg.interfaces.len(),
+            cfg.policy.len(),
+            cfg.peers.len()
+        );
+        for iface in &cfg.interfaces {
+            println!(
+                "  interface '{}': in={} out={} frag={}",
+                iface.tag, iface.incoming_name, iface.outgoing_name, iface.fragment_size
+            );
+        }
+        for rule in &cfg.policy {
+            let enc = if rule.encryption.enabled {
+                let names: Vec<&str> = rule.encryption.ciphers.iter().map(|c| c.as_str()).collect();
+                format!(
+                    "on [{}] rekey={}s",
+                    names.join(","),
+                    rule.encryption.rekey_interval_secs
+                )
+            } else {
+                "off".to_string()
+            };
+            println!(
+                "  policy '{}': out={} in={} encryption={}",
+                rule.tag, rule.outgoing_proto.mode, rule.incoming_proto.mode, enc
+            );
+        }
+        for peer in &cfg.peers {
+            println!(
+                "  peer '{}': addr={} policy='{}' iface='{}' forwards={}",
+                peer.hid,
+                peer.address,
+                if peer.policy_tag.is_empty() {
+                    "(default)"
+                } else {
+                    &peer.policy_tag
+                },
+                if peer.interface_tag.is_empty() {
+                    "(default)"
+                } else {
+                    &peer.interface_tag
+                },
+                peer.forwards.len()
+            );
+            for fwd in &peer.forwards {
+                println!(
+                    "    forward {}:{} -> {}:{} ({})",
+                    fwd.bind.address,
+                    fwd.bind.port,
+                    fwd.redirect.address,
+                    fwd.redirect.port,
+                    fwd.protocol.as_str()
+                );
+            }
         }
     }
 }
@@ -477,8 +571,13 @@ fn main() {
             cmd_gen_hid(count);
             return;
         }
-        Some(Cmd::CheckConfig { config, mode }) => {
-            cmd_check_config(&config, &mode);
+        Some(Cmd::CheckConfig {
+            config,
+            mode,
+            offline,
+            strict,
+        }) => {
+            cmd_check_config(&config, &mode, offline, strict);
             return;
         }
         Some(Cmd::Status {
@@ -549,10 +648,30 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         CliMode::Server => (Mode::Server, "server"),
     };
 
-    let cfg = match config::load(Path::new(&config_path), cfg_mode) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("evasion: config error: {}", e);
+    if let Some(ref level_str) = log_level_override {
+        if logger::Level::parse_strict(level_str).is_none() {
+            eprintln!(
+                "evasion: invalid --log-level '{}' (expected: trace | debug | info | warn | error | fatal)",
+                level_str
+            );
+            std::process::exit(1);
+        }
+    }
+
+    let (cfg_opt, report) = config::validate_file(Path::new(&config_path), cfg_mode, true);
+    if report.has_errors() {
+        eprintln!(
+            "evasion: config validation failed ({} error{}):",
+            report.error_count(),
+            if report.error_count() == 1 { "" } else { "s" }
+        );
+        eprint!("{}", report.format_human());
+        std::process::exit(1);
+    }
+    let cfg = match cfg_opt {
+        Some(c) => c,
+        None => {
+            eprintln!("evasion: config validation failed");
             std::process::exit(1);
         }
     };
@@ -570,6 +689,13 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
         mode_str
     );
     log_info!("config: {}", config_path);
+    for w in report.warnings() {
+        if w.path.is_empty() {
+            log_warn!("config warning: {}", w.message);
+        } else {
+            log_warn!("config warning ({}): {}", w.path, w.message);
+        }
+    }
     if fastpath::available() {
         log_info!("{}", fastpath::describe());
     }
@@ -634,15 +760,19 @@ fn run(mode: CliMode, config_path: String, log_level_override: Option<String>) {
                 let sighup_triggered = RELOAD_FLAG.swap(false, Ordering::AcqRel);
                 let api_triggered = reload_rx_api.try_recv().is_ok();
                 if sighup_triggered || api_triggered {
-                    match config::load(Path::new(&path2), cfg_mode) {
-                        Ok(new_cfg) => {
-                            cfg2.swap(new_cfg);
-                            metrics::global()
-                                .reloads_hot
-                                .fetch_add(1, Ordering::Relaxed);
-                            log_info!("config hot-reloaded");
+                    let (new_cfg_opt, rep) =
+                        config::validate_file(Path::new(&path2), cfg_mode, true);
+                    if rep.has_errors() {
+                        log_warn!("hot-reload failed: {}", rep.format_errors_compact());
+                    } else if let Some(new_cfg) = new_cfg_opt {
+                        for w in rep.warnings() {
+                            log_warn!("hot-reload config warning ({}): {}", w.path, w.message);
                         }
-                        Err(e) => log_warn!("hot-reload failed: {}", e),
+                        cfg2.swap(new_cfg);
+                        metrics::global()
+                            .reloads_hot
+                            .fetch_add(1, Ordering::Relaxed);
+                        log_info!("config hot-reloaded");
                     }
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -744,5 +874,17 @@ mod tests {
 
         let s = Cli::try_parse_from(["evasion", "status", "--json", "--token", "t"]);
         assert!(s.is_ok());
+
+        let c = Cli::try_parse_from([
+            "evasion",
+            "check-config",
+            "--config",
+            "examples/client.json",
+            "--mode",
+            "client",
+            "--offline",
+            "--strict",
+        ]);
+        assert!(c.is_ok());
     }
 }
