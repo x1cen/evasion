@@ -3,6 +3,7 @@ pub mod logger;
 pub mod api;
 pub mod client;
 pub mod config;
+pub mod crypto;
 pub mod epoll;
 pub mod error;
 pub mod fastpath;
