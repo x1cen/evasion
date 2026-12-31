@@ -16,3 +16,4 @@ pub mod rng;
 pub mod server;
 #[cfg(test)]
 mod spoof_test;
+pub mod tunnel;
